@@ -1,0 +1,1296 @@
+import { describe, it, before, after } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import {
+  DEFAULT_API_URL,
+  DEFAULT_EDGE_URL,
+  Ring0Client,
+  Ring0Error,
+  createClient,
+} from "../src/index.js";
+
+const PNG_HEADER = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
+const VALID_KEY = "ring0_test_secret_key";
+
+interface RecordedRequest {
+  method: string;
+  url: string;
+  headers: http.IncomingHttpHeaders;
+  bodyText: string;
+  bodyJson: Record<string, any> | undefined;
+}
+
+interface MockApiServer {
+  server: http.Server;
+  baseUrl: string;
+  requests: RecordedRequest[];
+}
+
+function startMockApiServer(): Promise<MockApiServer> {
+  const requests: RecordedRequest[] = [];
+
+  const sampleSandbox = (overrides: Record<string, unknown> = {}) => ({
+    id: "sbx-a1b2c3d4e5",
+    name: "agent-1",
+    size: "default",
+    region: "us-east",
+    state: "running",
+    nested_kvm: false,
+    generation: 1,
+    node_id: "node-us-east-1",
+    guest_ip: "198.51.100.2",
+    ssh_command: "ring0 ssh sbx-a1b2c3d4e5",
+    preview_base_url: "https://on.ring0.run/s/sbx-a1b2c3d4e5",
+    idle_hibernate_secs: 600,
+    hard_ttl_secs: 86400,
+    last_state_change_unix: 1700000000,
+    created_at: "2026-01-01T00:00:00Z",
+    ...overrides,
+  });
+
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      const bodyText = Buffer.concat(chunks).toString("utf8");
+      let bodyJson: Record<string, any> | undefined;
+      if (bodyText) {
+        try {
+          bodyJson = JSON.parse(bodyText) as Record<string, any>;
+        } catch {
+          bodyJson = undefined;
+        }
+      }
+      const method = req.method ?? "GET";
+      const reqUrl = req.url ?? "/";
+      requests.push({
+        method,
+        url: reqUrl,
+        headers: req.headers,
+        bodyText,
+        bodyJson,
+      });
+
+      const parsedUrl = new URL(reqUrl, "http://127.0.0.1");
+      const pathname = parsedUrl.pathname;
+
+      const sendJson = (status: number, data: unknown) => {
+        const payload = JSON.stringify(data);
+        res.writeHead(status, {
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(payload),
+        });
+        res.end(payload);
+      };
+
+      if (method === "GET" && pathname === "/api/v1/health") {
+        sendJson(200, { status: "ok", service: "ring0-api", version: "0.1.0" });
+        return;
+      }
+
+      if (pathname === "/api/v1/sandboxes/err-502") {
+        res.writeHead(502, { "Content-Type": "text/plain" });
+        res.end("Bad Gateway");
+        return;
+      }
+
+      if (req.headers.authorization !== `Bearer ${VALID_KEY}`) {
+        sendJson(401, {
+          error: "unauthorized",
+          message: "missing or invalid Authorization: Bearer token",
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/v1/ws/ticket") {
+        sendJson(200, {
+          ticket: "wst_0123456789abcdef0123456789abcdef0123456789abcdef",
+          expires_in_secs: 60,
+          ws_url: "wss://api.ring0.run/api/v1/ws?ticket=wst_0123456789abcdef0123456789abcdef0123456789abcdef",
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/v1/sandboxes") {
+        if (bodyJson?.name === "no-credits") {
+          sendJson(402, {
+            error: "insufficient_credits",
+            message: "prepaid credit balance is exhausted",
+          });
+          return;
+        }
+        sendJson(
+          201,
+          sampleSandbox({
+            name: bodyJson?.name ?? "agent-1",
+            size: bodyJson?.size ?? "default",
+            region: bodyJson?.region ?? "us-east",
+            nested_kvm: Boolean(bodyJson?.nested_kvm),
+          }),
+        );
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/v1/sandboxes") {
+        sendJson(200, [sampleSandbox()]);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/v1/sandboxes/missing") {
+        sendJson(404, { error: "not_found", message: "sandbox 'missing' not found" });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/v1/sandboxes/sbx-1") {
+        sendJson(200, sampleSandbox({ id: "sbx-1" }));
+        return;
+      }
+
+      if (method === "PATCH" && pathname === "/api/v1/sandboxes/sbx-1") {
+        sendJson(
+          200,
+          sampleSandbox({
+            id: "sbx-1",
+            name: bodyJson?.name ?? "agent-1",
+            idle_hibernate_secs: bodyJson?.idle_hibernate_secs ?? 600,
+            hard_ttl_secs: bodyJson?.hard_ttl_secs ?? 86400,
+          }),
+        );
+        return;
+      }
+
+      if (method === "DELETE" && pathname === "/api/v1/sandboxes/sbx-1") {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/v1/sandboxes/sbx-1/hibernate") {
+        sendJson(200, {
+          sandbox: sampleSandbox({ id: "sbx-1", state: "hibernated" }),
+          snapshot_id: "snap-hib-1",
+          snapshot_ms: 420,
+          local_nvme_mib: 312,
+          r2_zstd_mib: bodyJson?.upload_to_r2 ? 128 : 0,
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/v1/sandboxes/sbx-1/wake") {
+        sendJson(200, {
+          sandbox: sampleSandbox({ id: "sbx-1", state: "running", generation: 2 }),
+          wake_ms: 344,
+          generation: 2,
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/v1/sandboxes/sbx-1/fork") {
+        sendJson(
+          201,
+          sampleSandbox({
+            id: "sbx-fork-1",
+            name: bodyJson?.name ?? "forked",
+            generation: 2,
+          }),
+        );
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/v1/sandboxes/sbx-1/recover") {
+        sendJson(
+          201,
+          sampleSandbox({
+            id: "sbx-rec-1",
+            name: bodyJson?.name ?? "restored-agent",
+            size: "large",
+            state: "running",
+          }),
+        );
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/v1/sandboxes/sbx-1/metrics") {
+        const range = parsedUrl.searchParams.get("range") ?? "1h";
+        sendJson(200, {
+          sandbox_id: "sbx-1",
+          range,
+          points: [
+            {
+              ts: 1700000100,
+              cpu_pct: 24.5,
+              ram_used_mib: 1024,
+              ram_total_mib: 8192,
+              disk_used_gib: 4.2,
+              disk_total_gib: 51,
+              io_read_kbps: 120.4,
+              io_write_kbps: 45.1,
+            },
+          ],
+          top_processes: [{ pid: 412, name: "node", cpu_pct: 18.2, ram_mb: 310.5 }],
+          latest: {
+            sampled_at: 1700000100,
+            cpu_pct: 24.5,
+            ram_used_mib: 1024,
+            ram_total_mib: 8192,
+            disk_used_gib: 4.2,
+            disk_total_gib: 51,
+            io_read_kbps: 120.4,
+            io_write_kbps: 45.1,
+            top_processes: [{ pid: 412, name: "node", cpu_pct: 18.2, ram_mb: 310.5 }],
+          },
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/v1/sandboxes/sbx-1/stop") {
+        sendJson(200, {
+          sandbox: sampleSandbox({ id: "sbx-1", state: "stopped" }),
+          snapshot_id: bodyJson?.take_final_snapshot ? "snap-final-1" : "",
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/v1/sandboxes/sbx-1/commands") {
+        sendJson(200, {
+          exit_code: 0,
+          stdout: `ran: ${bodyJson?.cmd}\n`,
+          stderr: "",
+          duration_ms: 17,
+          truncated: false,
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/v1/sandboxes/sbx-1/files") {
+        const filePath = parsedUrl.searchParams.get("path") ?? "";
+        const content = Buffer.from(`contents of ${filePath}`, "utf8");
+        if (String(req.headers.accept || "").includes("application/octet-stream")) {
+          res.writeHead(200, { "Content-Type": "application/octet-stream" });
+          res.end(content);
+          return;
+        }
+        sendJson(200, {
+          path: filePath,
+          mode: 0o644,
+          size_bytes: content.length,
+          content_base64: content.toString("base64"),
+          content_utf8: content.toString("utf8"),
+        });
+        return;
+      }
+
+      if (method === "PUT" && pathname === "/api/v1/sandboxes/sbx-1/files") {
+        const len = bodyJson?.content_base64
+          ? Buffer.from(String(bodyJson.content_base64), "base64").length
+          : Buffer.byteLength(String(bodyJson?.content ?? ""), "utf8");
+        sendJson(200, {
+          path: bodyJson?.path,
+          bytes_written: len,
+        });
+        return;
+      }
+
+      if (method === "PUT" && pathname === "/api/v1/sandboxes/sbx-1/network-policy") {
+        sendJson(200, { applied: true });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/v1/sandboxes/sbx-1/approvals") {
+        sendJson(200, [
+          {
+            approval_id: "appr-42",
+            sandbox_id: "sbx-1",
+            rule_id: "stripe-charge",
+            method: "POST",
+            domain: "api.stripe.com",
+            path: "/v1/charges",
+            created_unix: 1700000100,
+          },
+        ]);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/v1/sandboxes/sbx-1/approvals/appr-42") {
+        sendJson(200, {
+          resolved: true,
+          approval_id: "appr-42",
+          approved: Boolean(bodyJson?.approved),
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/v1/sandboxes/sbx-1/desktop") {
+        sendJson(200, {
+          sandbox_id: "sbx-1",
+          websocket_port: 6901,
+          display: ":1",
+          viewer_url: "https://on.ring0.run/s/sbx-1/6901",
+        });
+        return;
+      }
+
+      if (method === "DELETE" && pathname === "/api/v1/sandboxes/sbx-1/desktop") {
+        sendJson(200, { stopped: true });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/v1/sandboxes/sbx-1/desktop/screenshot") {
+        const wantsRaw =
+          Boolean(bodyJson?.raw) ||
+          String(req.headers.accept || "").includes("image/png") ||
+          String(req.headers.accept || "").includes("image/webp");
+        const fmt = String(bodyJson?.format ?? "png");
+        if (wantsRaw) {
+          res.writeHead(200, {
+            "Content-Type": fmt === "webp" ? "image/webp" : "image/png",
+          });
+          res.end(PNG_HEADER);
+          return;
+        }
+        sendJson(200, {
+          format: fmt,
+          duration_ms: 19,
+          bytes: PNG_HEADER.length,
+          image_base64: PNG_HEADER.toString("base64"),
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/v1/sandboxes/sbx-1/desktop/input") {
+        sendJson(200, { duration_ms: 4 });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/v1/sandboxes/sbx-1/snapshots") {
+        sendJson(201, {
+          snapshot_id: "snap-ckpt-1",
+          sandbox_id: "sbx-1",
+          label: bodyJson?.label ?? "snap-default",
+          delta_mib: 5,
+          uploaded_to_r2: Boolean(bodyJson?.upload_to_r2),
+          created_at: "2026-01-01T00:05:00Z",
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/v1/snapshots") {
+        sendJson(200, [
+          {
+            snapshot_id: "snap-ckpt-1",
+            sandbox_id: "sbx-1",
+            label: "checkpoint-1",
+            delta_mib: 5,
+            uploaded_to_r2: false,
+            created_at: "2026-01-01T00:05:00Z",
+          },
+        ]);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/v1/sandboxes/sbx-1/schedules") {
+        sendJson(201, {
+          id: "sched-12345678",
+          sandbox_id: "sbx-1",
+          interval_secs: bodyJson?.interval_secs,
+          cmd: bodyJson?.cmd,
+          rehibernate_after: bodyJson?.rehibernate_after ?? true,
+          enabled: true,
+          created_at: "2026-01-01T00:06:00Z",
+          last_run_unix: null,
+          next_run_unix: 1700000300,
+          last_exit_code: null,
+          last_output: null,
+          run_count: 0,
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/v1/sandboxes/sbx-1/schedules") {
+        sendJson(200, [
+          {
+            id: "sched-12345678",
+            sandbox_id: "sbx-1",
+            interval_secs: 300,
+            cmd: "uptime",
+            rehibernate_after: true,
+            enabled: true,
+            created_at: "2026-01-01T00:06:00Z",
+            last_run_unix: null,
+            next_run_unix: 1700000300,
+            last_exit_code: null,
+            last_output: null,
+            run_count: 0,
+          },
+        ]);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/v1/billing/balance") {
+        sendJson(200, {
+          starting_credits_usd: 20.0,
+          spent_usd: 0.045,
+          settled_spent_usd: 0.045,
+          accrued_unsettled_usd: 0.0,
+          remaining_credits_usd: 19.955,
+          running_sandboxes: 1,
+          hibernated_sandboxes: 0,
+          stopped_sandboxes: 0,
+          current_burn_rate_usd_per_hr: 0.045,
+          total_running_secs: 3600,
+          per_sandbox: [],
+          recent_entries: [],
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/v1/nodes") {
+        sendJson(200, [
+          {
+            node_id: "node-us-east-1",
+            region: "us-east",
+            total_threads: 128,
+            allocated_vcpus: 4,
+            total_ram_mib: 524288,
+            allocated_ram_mib: 8192,
+            zfs_free_gib: 3200,
+            running_sandboxes: 1,
+            hibernated_sandboxes: 2,
+            grpc_endpoint: "http://127.0.0.1:50051",
+          },
+        ]);
+        return;
+      }
+
+      if (method === "GET" && (pathname === "/api/v1/console/overview" || pathname === "/api/v1/account")) {
+        sendJson(200, {
+          org: { id: "org_default", slug: "org_default", name: "Default Organization", plan: "indie" },
+          counts: { sandboxes_total: 2, running: 1, hibernated: 1, stopped: 0, secrets: 1, ssh_keys: 1 },
+          billing: {
+            credits_remaining_usd: 19.955,
+            current_burn_rate_usd_per_hr: 0.045,
+            free_tier_weekly_used_secs: 0,
+            free_tier_weekly_limit_secs: 36000,
+          },
+          recent_audit_logs: [
+            {
+              id: "aud-1",
+              org_id: "org_default",
+              sandbox_id: "sbx-1",
+              action: "sandbox.updated",
+              resource_type: "sandbox",
+              resource_id: "sbx-1",
+              actor: "key_1",
+              summary: "Updated sandbox sbx-1",
+              metadata: {},
+              created_at: "2026-01-01T00:10:00Z",
+            },
+          ],
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/v1/secrets") {
+        sendJson(200, [
+          {
+            id: "sec-1",
+            name: "ANTHROPIC_API_KEY",
+            description: "Prod Claude key",
+            allowed_domains: ["api.anthropic.com"],
+            value_preview: "sk-a...1234",
+            version: 1,
+            created_at: "2026-01-01T00:00:00Z",
+            updated_at: "2026-01-01T00:00:00Z",
+          },
+        ]);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/v1/secrets") {
+        sendJson(201, {
+          id: "sec-1",
+          name: bodyJson?.name,
+          description: bodyJson?.description ?? "",
+          allowed_domains: bodyJson?.allowed_domains ?? [],
+          value_preview: "sk-a...1234",
+          version: 1,
+          created_at: "2026-01-01T00:00:00Z",
+          updated_at: "2026-01-01T00:00:00Z",
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/v1/secrets/ANTHROPIC_API_KEY") {
+        sendJson(200, {
+          id: "sec-1",
+          name: "ANTHROPIC_API_KEY",
+          description: "Prod Claude key",
+          allowed_domains: ["api.anthropic.com"],
+          value_preview: "sk-a...1234",
+          version: 1,
+          created_at: "2026-01-01T00:00:00Z",
+          updated_at: "2026-01-01T00:00:00Z",
+        });
+        return;
+      }
+
+      if (method === "PUT" && pathname === "/api/v1/secrets/ANTHROPIC_API_KEY") {
+        sendJson(200, {
+          id: "sec-1",
+          name: "ANTHROPIC_API_KEY",
+          description: bodyJson?.description ?? "Rotated key",
+          allowed_domains: bodyJson?.allowed_domains ?? ["api.anthropic.com"],
+          value_preview: "sk-a...9999",
+          version: 2,
+          created_at: "2026-01-01T00:00:00Z",
+          updated_at: "2026-01-01T01:00:00Z",
+        });
+        return;
+      }
+
+      if (method === "DELETE" && pathname === "/api/v1/secrets/ANTHROPIC_API_KEY") {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/v1/approvals") {
+        sendJson(200, {
+          approvals: [
+            {
+              approval_id: "appr-42",
+              sandbox_id: "sbx-1",
+              rule_id: "stripe-charge",
+              method: "POST",
+              domain: "api.stripe.com",
+              path: "/v1/charges",
+              created_unix: 1700000100,
+            },
+          ],
+        });
+        return;
+      }
+
+      if (method === "DELETE" && pathname === "/api/v1/sandboxes/sbx-1/schedules/sched-12345678") {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+
+      if (method === "DELETE" && pathname === "/api/v1/snapshots/snap-ckpt-1") {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+
+      if (method === "PUT" && pathname === "/api/v1/environments/claude-prod") {
+        sendJson(200, {
+          name: "claude-prod",
+          repos: bodyJson?.repos ?? [],
+          env_vars: bodyJson?.env_vars ?? {},
+          secret_files: [],
+          setup_script: bodyJson?.setup_script ?? "",
+          safe_for_third_parties: Boolean(bodyJson?.safe_for_third_parties),
+          created_at: "2026-01-01T00:00:00Z",
+          updated_at: "2026-01-01T00:15:00Z",
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/v1/ssh-keys") {
+        sendJson(200, [
+          {
+            id: "sshk-1",
+            name: "macbook",
+            key_type: "ssh-ed25519",
+            fingerprint: "SHA256:abcdef123456",
+            public_key_preview: "ssh-ed25519 AAAA...user@mac",
+            created_at: "2026-01-01T00:00:00Z",
+          },
+        ]);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/v1/ssh-keys") {
+        sendJson(201, {
+          id: "sshk-1",
+          name: bodyJson?.name,
+          key_type: "ssh-ed25519",
+          fingerprint: "SHA256:abcdef123456",
+          public_key_preview: "ssh-ed25519 AAAA...user@mac",
+          created_at: "2026-01-01T00:00:00Z",
+        });
+        return;
+      }
+
+      if (method === "DELETE" && pathname === "/api/v1/ssh-keys/sshk-1") {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/v1/webhooks/whk-1/test") {
+        sendJson(200, {
+          webhook_id: "whk-1",
+          delivered: true,
+          http_status: 200,
+          latency_ms: 42,
+          error: null,
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/v1/audit-logs") {
+        sendJson(200, {
+          audit_logs: [
+            {
+              id: "aud-1",
+              org_id: "org_default",
+              sandbox_id: parsedUrl.searchParams.get("sandbox_id") ?? "sbx-1",
+              action: parsedUrl.searchParams.get("action") ?? "secret.created",
+              resource_type: "secret",
+              resource_id: "ANTHROPIC_API_KEY",
+              actor: "key_1",
+              summary: "Created secret ANTHROPIC_API_KEY",
+              metadata: { limit: parsedUrl.searchParams.get("limit") },
+              created_at: "2026-01-01T00:10:00Z",
+            },
+          ],
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/v1/integrations/github-actions") {
+        sendJson(200, {
+          integrations: [
+            {
+              id: "gha-1",
+              name: "acme-ci",
+              scope: "repo",
+              owner: "acme",
+              repo: "monorepo",
+              github_token_secret_name: "GITHUB_RUNNER_PAT",
+              default_size: "default",
+              required_labels: ["self-hosted", "ring0"],
+              cache_snapshot_id: "snap-ci-1",
+              enable_nested_kvm: false,
+              runner_group_id: null,
+              runner_version: "latest",
+              auto_terminate_on_complete: true,
+              enabled: true,
+              webhook_url: "https://api.ring0.run/api/v1/integrations/github-actions/gha-1/webhook",
+              jobs_dispatched: 12,
+              jobs_completed: 11,
+              created_at: "2026-01-01T00:00:00Z",
+              updated_at: "2026-01-01T00:10:00Z",
+            },
+          ],
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/v1/integrations/github-actions") {
+        sendJson(201, {
+          integration: {
+            id: "gha-2",
+            name: bodyJson?.name,
+            scope: bodyJson?.scope,
+            owner: bodyJson?.owner,
+            repo: bodyJson?.repo ?? null,
+            github_token_secret_name: bodyJson?.github_token_secret_name ?? null,
+            default_size: bodyJson?.default_size ?? "default",
+            required_labels: bodyJson?.required_labels ?? ["self-hosted", "ring0"],
+            cache_snapshot_id: bodyJson?.cache_snapshot_id ?? null,
+            enable_nested_kvm: Boolean(bodyJson?.enable_nested_kvm),
+            runner_group_id: bodyJson?.runner_group_id ?? null,
+            runner_version: bodyJson?.runner_version ?? null,
+            auto_terminate_on_complete: bodyJson?.auto_terminate_on_complete ?? true,
+            enabled: true,
+            webhook_url: "https://api.ring0.run/api/v1/integrations/github-actions/gha-2/webhook",
+            jobs_dispatched: 0,
+            jobs_completed: 0,
+            created_at: "2026-01-01T00:15:00Z",
+            updated_at: "2026-01-01T00:15:00Z",
+          },
+          webhook_url: "https://api.ring0.run/api/v1/integrations/github-actions/gha-2/webhook",
+          webhook_secret: "whsec_gha_onetime_secret_123",
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/v1/integrations/github-actions/jobs") {
+        sendJson(200, [
+          {
+            id: "ghj-1",
+            integration_id: "gha-1",
+            integration_name: "acme-ci",
+            org_id: "org_default",
+            github_job_id: 9001,
+            github_run_id: 5001,
+            repo_full_name: "acme/monorepo",
+            workflow_name: "CI",
+            job_name: "test-suite",
+            sandbox_id: "sbx-ci-1",
+            size: "large",
+            nested_kvm: false,
+            labels: ["self-hosted", "ring0", "ring0-large"],
+            status: "completed",
+            conclusion: "success",
+            running_secs: 48,
+            cost_usd: 0.0012,
+            has_logs: true,
+            created_at_unix: 1700000100,
+            completed_at_unix: 1700000148,
+          },
+        ]);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/v1/integrations/github-actions/jobs/ghj-1") {
+        sendJson(200, {
+          id: "ghj-1",
+          integration_id: "gha-1",
+          integration_name: "acme-ci",
+          org_id: "org_default",
+          github_job_id: 9001,
+          repo_full_name: "acme/monorepo",
+          workflow_name: "CI",
+          job_name: "test-suite",
+          sandbox_id: "sbx-ci-1",
+          size: "large",
+          nested_kvm: false,
+          labels: ["self-hosted", "ring0", "ring0-large"],
+          status: "completed",
+          conclusion: "success",
+          running_secs: 48,
+          cost_usd: 0.0012,
+          has_logs: true,
+          created_at_unix: 1700000100,
+          completed_at_unix: 1700000148,
+          logs_excerpt: "Runner registered\nAll tests passed\n",
+          integration: {
+            id: "gha-1",
+            name: "acme-ci",
+            scope: "repo",
+            owner: "acme",
+            repo: "monorepo",
+            default_size: "default",
+            required_labels: ["self-hosted", "ring0"],
+            enable_nested_kvm: false,
+            auto_terminate_on_complete: true,
+            enabled: true,
+          },
+          timeline: [
+            {
+              id: "aud-job-1",
+              org_id: "org_default",
+              sandbox_id: "sbx-ci-1",
+              action: "gha.job.completed",
+              resource_type: "gha_job",
+              resource_id: "ghj-1",
+              actor: "webhook",
+              summary: "Runner job completed",
+              metadata: {},
+              created_at: "2026-01-01T00:10:00Z",
+            },
+          ],
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/v1/integrations/github-actions/gha-1") {
+        sendJson(200, {
+          integration: {
+            id: "gha-1",
+            name: "acme-ci",
+            scope: "repo",
+            owner: "acme",
+            repo: "monorepo",
+            github_token_secret_name: "GITHUB_RUNNER_PAT",
+            default_size: "default",
+            required_labels: ["self-hosted", "ring0"],
+            cache_snapshot_id: "snap-ci-1",
+            enable_nested_kvm: false,
+            auto_terminate_on_complete: true,
+            enabled: true,
+            webhook_url: "https://api.ring0.run/api/v1/integrations/github-actions/gha-1/webhook",
+            jobs_dispatched: 12,
+            jobs_completed: 11,
+            created_at: "2026-01-01T00:00:00Z",
+            updated_at: "2026-01-01T00:10:00Z",
+          },
+          jobs: [
+            {
+              id: "ghj-1",
+              integration_id: "gha-1",
+              github_job_id: 9001,
+              workflow_name: "CI",
+              job_name: "test-suite",
+              sandbox_id: "sbx-ci-1",
+              size: "large",
+              labels: ["self-hosted", "ring0", "ring0-large"],
+              status: "completed",
+              conclusion: "success",
+              created_at: "2026-01-01T00:09:00Z",
+            },
+          ],
+        });
+        return;
+      }
+
+      if (method === "PATCH" && pathname === "/api/v1/integrations/github-actions/gha-1") {
+        sendJson(200, {
+          integration: {
+            id: "gha-1",
+            name: bodyJson?.name ?? "acme-ci",
+            scope: "repo",
+            owner: "acme",
+            repo: "monorepo",
+            default_size: bodyJson?.default_size ?? "large",
+            required_labels: bodyJson?.required_labels ?? ["self-hosted", "ring0"],
+            cache_snapshot_id: bodyJson?.cache_snapshot_id ?? "snap-ci-2",
+            enable_nested_kvm: bodyJson?.enable_nested_kvm ?? true,
+            auto_terminate_on_complete: bodyJson?.auto_terminate_on_complete ?? true,
+            enabled: bodyJson?.enabled ?? false,
+            created_at: "2026-01-01T00:00:00Z",
+            updated_at: "2026-01-01T00:20:00Z",
+          },
+        });
+        return;
+      }
+
+      if (method === "DELETE" && pathname === "/api/v1/integrations/github-actions/gha-1") {
+        sendJson(200, { deleted: true, id: "gha-1" });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/v1/integrations/github-actions/gha-1/jobs") {
+        sendJson(200, {
+          jobs: [
+            {
+              id: "ghj-1",
+              integration_id: "gha-1",
+              github_job_id: 9001,
+              workflow_name: "CI",
+              job_name: "test-suite",
+              sandbox_id: "sbx-ci-1",
+              size: "large",
+              labels: ["self-hosted", "ring0", "ring0-large"],
+              status: "completed",
+              conclusion: "success",
+              created_at: "2026-01-01T00:09:00Z",
+            },
+          ],
+        });
+        return;
+      }
+
+      sendJson(404, { error: "not_found", message: `unknown route ${method} ${pathname}` });
+    });
+  });
+
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address() as AddressInfo;
+      resolve({
+        server,
+        baseUrl: `http://127.0.0.1:${addr.port}`,
+        requests,
+      });
+    });
+  });
+}
+
+describe("@ring0/sdk Ring0Client", () => {
+  let mock: MockApiServer;
+  let client: Ring0Client;
+
+  before(async () => {
+    mock = await startMockApiServer();
+    client = new Ring0Client({
+      apiUrl: `${mock.baseUrl}/api/v1/`,
+      edgeUrl: "https://on.ring0.run/",
+      apiKey: VALID_KEY,
+    });
+  });
+
+  after(async () => {
+    await new Promise<void>((resolve) => mock.server.close(() => resolve()));
+  });
+
+  it("exposes production defaults, normalizes apiUrl / edgeUrl, and computes Wake-on-HTTP previewUrl", () => {
+    assert.equal(DEFAULT_API_URL, "https://api.ring0.run");
+    assert.equal(DEFAULT_EDGE_URL, "https://on.ring0.run");
+    assert.equal(client.apiUrl, mock.baseUrl);
+    assert.equal(client.edgeUrl, "https://on.ring0.run");
+    assert.equal(client.previewUrl("sbx-1", 3000), "https://on.ring0.run/s/sbx-1/3000");
+    assert.equal(
+      client.previewUrl("sbx-1", 3000, "api/health"),
+      "https://on.ring0.run/s/sbx-1/3000/api/health",
+    );
+    assert.ok(createClient({ apiUrl: mock.baseUrl, apiKey: VALID_KEY }) instanceof Ring0Client);
+  });
+
+  it("calls unauthenticated /health and enforces Bearer auth on protected endpoints", async () => {
+    const unauthClient = new Ring0Client({ apiUrl: mock.baseUrl, apiKey: "" });
+    const h = await unauthClient.health();
+    assert.equal(h.status, "ok");
+    assert.equal(h.service, "ring0-api");
+
+    const lastHealthReq = mock.requests.at(-1)!;
+    assert.equal(lastHealthReq.headers.authorization, undefined);
+
+    await assert.rejects(
+      () => unauthClient.listSandboxes(),
+      (err: unknown) => {
+        assert.ok(err instanceof Ring0Error);
+        assert.equal(err.status, 401);
+        assert.equal(err.code, "unauthorized");
+        return true;
+      },
+    );
+  });
+
+  it("handles 402, 404, and non-JSON 502 API errors as Ring0Error", async () => {
+    await assert.rejects(
+      () => client.createSandbox({ name: "no-credits" }),
+      (err: unknown) =>
+        err instanceof Ring0Error && err.status === 402 && err.code === "insufficient_credits",
+    );
+
+    await assert.rejects(
+      () => client.getSandbox("missing"),
+      (err: unknown) => err instanceof Ring0Error && err.status === 404 && err.code === "not_found",
+    );
+
+    await assert.rejects(
+      () => client.getSandbox("err-502"),
+      (err: unknown) => err instanceof Ring0Error && err.status === 502 && err.code === "http_502",
+    );
+  });
+
+  it("exercises sandbox lifecycle, metrics, recovery, and WebSocket ticket endpoints", async () => {
+    const wsTicket = await client.createWsTicket();
+    assert.match(wsTicket.ticket, /^wst_/);
+    assert.equal(wsTicket.expires_in_secs, 60);
+    assert.match(wsTicket.ws_url, /\/api\/v1\/ws\?ticket=wst_/);
+    assert.equal(mock.requests.at(-1)!.method, "POST");
+    assert.equal(mock.requests.at(-1)!.url, "/api/v1/ws/ticket");
+
+    const created = await client.createSandbox({
+      name: "ci-runner",
+      size: "large",
+      region: "us-east",
+      nested_kvm: true,
+      env_vars: { FOO: "bar" },
+    });
+    assert.equal(created.size, "large");
+    assert.equal(created.nested_kvm, true);
+    assert.equal(mock.requests.at(-1)!.method, "POST");
+    assert.equal(mock.requests.at(-1)!.url, "/api/v1/sandboxes");
+    assert.equal(mock.requests.at(-1)!.headers.authorization, `Bearer ${VALID_KEY}`);
+    assert.deepEqual(mock.requests.at(-1)!.bodyJson?.env_vars, { FOO: "bar" });
+
+    const list = await client.listSandboxes();
+    assert.equal(list.length, 1);
+
+    const one = await client.getSandbox("sbx-1");
+    assert.equal(one.id, "sbx-1");
+
+    const metrics = await client.getSandboxMetrics("sbx-1", { range: "24h" });
+    assert.equal(metrics.sandbox_id, "sbx-1");
+    assert.equal(metrics.range, "24h");
+    assert.equal(metrics.points.length, 1);
+    assert.equal(metrics.top_processes[0]?.name, "node");
+    assert.equal(metrics.latest?.cpu_pct, 24.5);
+    assert.equal(mock.requests.at(-1)!.url, "/api/v1/sandboxes/sbx-1/metrics?range=24h");
+
+    const hib = await client.hibernateSandbox("sbx-1", { archive: true });
+    assert.equal(hib.sandbox.state, "hibernated");
+    assert.equal(hib.r2_zstd_mib, 128);
+    assert.deepEqual(mock.requests.at(-1)!.bodyJson, { upload_to_r2: true });
+
+    const woken = await client.wakeSandbox("sbx-1", { reason: "clean_hibernate" });
+    assert.equal(woken.sandbox.state, "running");
+    assert.equal(woken.wake_ms, 344);
+    assert.deepEqual(mock.requests.at(-1)!.bodyJson, { reason: "clean_hibernate" });
+
+    const forked = await client.forkSandbox("sbx-1", {
+      name: "polecat-1",
+      mode: "live_ram_and_disk",
+    });
+    assert.equal(forked.id, "sbx-fork-1");
+    assert.deepEqual(mock.requests.at(-1)!.bodyJson, {
+      name: "polecat-1",
+      mode: "live_ram_and_disk",
+    });
+
+    const recovered = await client.recoverSandbox("sbx-1", {
+      snapshot_id: "snap-ckpt-1",
+      name: "prod-restored",
+    });
+    assert.equal(recovered.id, "sbx-rec-1");
+    assert.equal(recovered.name, "prod-restored");
+    assert.equal(mock.requests.at(-1)!.method, "POST");
+    assert.equal(mock.requests.at(-1)!.url, "/api/v1/sandboxes/sbx-1/recover");
+    assert.deepEqual(mock.requests.at(-1)!.bodyJson, {
+      snapshot_id: "snap-ckpt-1",
+      name: "prod-restored",
+    });
+
+    const stopped = await client.stopSandbox("sbx-1", { take_final_snapshot: true });
+    assert.equal(stopped.sandbox.state, "stopped");
+    assert.equal(stopped.snapshot_id, "snap-final-1");
+
+    const destroyed = await client.destroySandbox("sbx-1");
+    assert.equal(destroyed, undefined);
+    assert.equal(mock.requests.at(-1)!.method, "DELETE");
+    assert.equal(mock.requests.at(-1)!.url, "/api/v1/sandboxes/sbx-1");
+  });
+
+  it("exercises exec, readFile (JSON + raw), and writeFile (text + binary)", async () => {
+    const out1 = await client.exec("sbx-1", { cmd: "uname -a", cwd: "/workspace", timeout_secs: 30 });
+    assert.equal(out1.exit_code, 0);
+    assert.equal(out1.stdout, "ran: uname -a\n");
+    assert.deepEqual(mock.requests.at(-1)!.bodyJson, {
+      cmd: "uname -a",
+      cwd: "/workspace",
+      timeout_secs: 30,
+    });
+
+    const out2 = await client.exec("sbx-1", "echo hi");
+    assert.equal(out2.stdout, "ran: echo hi\n");
+
+    const writtenText = await client.writeFile("sbx-1", {
+      path: "/tmp/hello.txt",
+      content: "hello ring0",
+      mode: 0o600,
+    });
+    assert.equal(writtenText.bytes_written, 11);
+    assert.equal(mock.requests.at(-1)!.method, "PUT");
+
+    const writtenBin = await client.writeFile("sbx-1", "/tmp/bin.dat", new Uint8Array([1, 2, 3, 4]));
+    assert.equal(writtenBin.bytes_written, 4);
+    assert.equal(mock.requests.at(-1)!.bodyJson?.content_base64, "AQIDBA==");
+
+    const readJson = await client.readFile("sbx-1", "/tmp/hello.txt", { max_bytes: 1024 });
+    assert.equal(readJson.content_utf8, "contents of /tmp/hello.txt");
+    assert.equal(
+      mock.requests.at(-1)!.url,
+      "/api/v1/sandboxes/sbx-1/files?path=%2Ftmp%2Fhello.txt&max_bytes=1024",
+    );
+
+    const readRaw = await client.readFile("sbx-1", "/tmp/hello.txt", { raw: true });
+    assert.ok(readRaw instanceof Uint8Array);
+    assert.equal(Buffer.from(readRaw).toString("utf8"), "contents of /tmp/hello.txt");
+  });
+
+  it("exercises Safe YOLO policy, approvals, desktop, snapshots, schedules, billing, and nodes", async () => {
+    const policyRes = await client.updateNetworkPolicy("sbx-1", {
+      outbound: "allow",
+      inbound: "ring0-only",
+      allow_domains: ["api.openai.com"],
+      credentials: [
+        {
+          domain: "api.openai.com",
+          header_name: "Authorization",
+          placeholder: "Bearer_DUMMY",
+          secret_ref: "sk-live-secret",
+        },
+      ],
+      budgets: [
+        {
+          id: "b1",
+          domain: "api.openai.com",
+          path_prefix: "/v1/",
+          max_requests: 50,
+          window_secs: 3600,
+        },
+      ],
+      approvals: [
+        {
+          id: "a1",
+          domain: "api.stripe.com",
+          methods: ["POST"],
+          path_prefix: "/v1/charges",
+        },
+      ],
+    });
+    assert.equal(policyRes.applied, true);
+
+    const approvals = await client.listApprovals("sbx-1");
+    assert.equal(approvals[0]?.approval_id, "appr-42");
+
+    const resolved = await client.resolveApproval("sbx-1", "appr-42", {
+      approved: true,
+      reason: "verified",
+    });
+    assert.equal(resolved.resolved, true);
+    assert.equal(resolved.approved, true);
+
+    const desk = await client.startDesktop("sbx-1", { width: 1920, height: 1080, fps: 60 });
+    assert.equal(desk.websocket_port, 6901);
+
+    const shotJson = await client.desktopScreenshot("sbx-1", { format: "png" });
+    assert.equal(shotJson.format, "png");
+    assert.equal(shotJson.image_base64, PNG_HEADER.toString("base64"));
+
+    const shotRaw = await client.desktopScreenshot("sbx-1", { format: "png", raw: true });
+    assert.ok(shotRaw instanceof Uint8Array);
+    assert.deepEqual(Buffer.from(shotRaw), PNG_HEADER);
+    assert.equal(mock.requests.at(-1)!.headers.accept, "image/png");
+
+    const inp = await client.desktopInput("sbx-1", {
+      action: "mouse_click",
+      x: 400,
+      y: 300,
+      button: 1,
+      count: 1,
+    });
+    assert.equal(inp.duration_ms, 4);
+
+    const deskStop = await client.stopDesktop("sbx-1");
+    assert.equal(deskStop.stopped, true);
+
+    const snap = await client.createSnapshot("sbx-1", { label: "checkpoint-1", archive: true });
+    assert.equal(snap.snapshot_id, "snap-ckpt-1");
+    assert.equal(snap.uploaded_to_r2, true);
+
+    const snaps = await client.listSnapshots();
+    assert.equal(snaps.length, 1);
+
+    const sched = await client.createSchedule("sbx-1", {
+      interval_secs: 300,
+      cmd: "uptime",
+      rehibernate_after: true,
+    });
+    assert.equal(sched.id, "sched-12345678");
+
+    const scheds = await client.listSchedules("sbx-1");
+    assert.equal(scheds.length, 1);
+
+    const bal = await client.getBalance();
+    assert.equal(bal.remaining_credits_usd, 19.955);
+
+    const nodes = await client.listNodes();
+    assert.equal(nodes[0]?.node_id, "node-us-east-1");
+  });
+
+  it("exercises Console parity endpoints: overview, PATCH sandbox, secrets, approvals, environments, ssh keys, webhook test, audit logs", async () => {
+    const overview = await client.getConsoleOverview();
+    assert.equal(overview.org.id, "org_default");
+    assert.equal(overview.counts.secrets, 1);
+    assert.equal(overview.billing.credits_remaining_usd, 19.955);
+    assert.equal(overview.recent_audit_logs.length, 1);
+
+    const patched = await client.updateSandbox("sbx-1", {
+      name: "renamed-box",
+      idle_hibernate_secs: 900,
+      hard_ttl_secs: 172800,
+    });
+    assert.equal(patched.name, "renamed-box");
+    assert.equal(patched.idle_hibernate_secs, 900);
+
+    const createdSecret = await client.createSecret({
+      name: "ANTHROPIC_API_KEY",
+      value: "sk-ant-real-1234",
+      description: "Prod Claude key",
+      allowed_domains: ["api.anthropic.com"],
+    });
+    assert.equal(createdSecret.version, 1);
+    assert.equal((await client.listSecrets()).length, 1);
+    assert.equal((await client.getSecret("ANTHROPIC_API_KEY")).name, "ANTHROPIC_API_KEY");
+    assert.equal(
+      (await client.rotateSecret("ANTHROPIC_API_KEY", { value: "sk-ant-rotated-9999" })).version,
+      2,
+    );
+    assert.equal(await client.deleteSecret("ANTHROPIC_API_KEY"), undefined);
+
+    const allApprovals = await client.listAllApprovals();
+    assert.equal(allApprovals[0]?.approval_id, "appr-42");
+
+    assert.equal(await client.deleteSchedule("sbx-1", "sched-12345678"), undefined);
+    assert.equal(await client.deleteSnapshot("snap-ckpt-1"), undefined);
+
+    const env = await client.upsertEnvironment("claude-prod", {
+      repos: ["https://github.com/acme/app"],
+      setup_script: "npm ci",
+      safe_for_third_parties: true,
+    });
+    assert.equal(env.safe_for_third_parties, true);
+
+    const addedKey = await client.addSshKey({
+      name: "macbook",
+      public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample user@mac",
+    });
+    assert.equal(addedKey.id, "sshk-1");
+    assert.equal((await client.listSshKeys()).length, 1);
+    assert.equal(await client.deleteSshKey("sshk-1"), undefined);
+
+    const ping = await client.testWebhook("whk-1");
+    assert.equal(ping.delivered, true);
+    assert.equal(ping.http_status, 200);
+
+    const logs = await client.listAuditLogs({
+      limit: 25,
+      sandbox_id: "sbx-1",
+      action: "secret.created",
+    });
+    assert.equal(logs[0]?.action, "secret.created");
+    assert.equal(
+      mock.requests.at(-1)!.url,
+      "/api/v1/audit-logs?limit=25&sandbox_id=sbx-1&action=secret.created",
+    );
+  });
+
+  it("exercises GitHub Actions Ephemeral Runner integration and org-wide job endpoints", async () => {
+    const list = await client.listGitHubActionsIntegrations();
+    assert.equal(list[0]?.id, "gha-1");
+
+    const created = await client.createGitHubActionsIntegration({
+      name: "org-runners",
+      scope: "org",
+      owner: "acme",
+      github_token_secret_name: "GITHUB_ORG_PAT",
+      default_size: "large",
+      required_labels: ["self-hosted", "ring0"],
+      cache_snapshot_id: "snap-ci-base",
+      enable_nested_kvm: true,
+      runner_group_id: 3,
+      runner_version: "2.323.0",
+      auto_terminate_on_complete: true,
+    });
+    assert.equal(created.integration.id, "gha-2");
+    assert.equal(created.webhook_secret, "whsec_gha_onetime_secret_123");
+
+    const detail = await client.getGitHubActionsIntegration("gha-1");
+    assert.equal(detail.integration.id, "gha-1");
+    assert.equal(detail.jobs[0]?.sandbox_id, "sbx-ci-1");
+
+    const updated = await client.updateGitHubActionsIntegration("gha-1", {
+      default_size: "large",
+      enable_nested_kvm: true,
+      enabled: false,
+    });
+    assert.equal(updated.integration.enabled, false);
+
+    const jobs = await client.listGitHubActionsJobs("gha-1");
+    assert.equal(jobs[0]?.github_job_id, 9001);
+
+    const allJobs = await client.listAllGhaJobs({ limit: 25 });
+    assert.equal(allJobs.length, 1);
+    assert.equal(allJobs[0]?.integration_name, "acme-ci");
+    assert.equal(mock.requests.at(-1)!.url, "/api/v1/integrations/github-actions/jobs?limit=25");
+
+    const jobDetail = await client.getGhaJobDetail("ghj-1");
+    assert.equal(jobDetail.id, "ghj-1");
+    assert.match(jobDetail.logs_excerpt ?? "", /All tests passed/);
+    assert.equal(jobDetail.integration?.id, "gha-1");
+    assert.equal(jobDetail.timeline[0]?.action, "gha.job.completed");
+    assert.equal(mock.requests.at(-1)!.url, "/api/v1/integrations/github-actions/jobs/ghj-1");
+
+    const deleted = await client.deleteGitHubActionsIntegration("gha-1");
+    assert.deepEqual(deleted, { deleted: true, id: "gha-1" });
+  });
+});
