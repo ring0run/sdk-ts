@@ -13,7 +13,7 @@ If you are using an AI coding agent with this repository, point it to [`AGENTS.m
 ## Highlights
 
 - **Zero runtime dependencies:** Uses Node 20+ native `fetch`, strict TypeScript types, and ESM modules.
-- **Production defaults built in:** Automatically targets `https://api.ring0.run` and `https://on.ring0.run` unless overridden via options or `RING0_API_URL` / `RING0_EDGE_URL`.
+- **Zero-config cloud endpoint:** Connects directly to `ring0.run` with only `RING0_API_KEY`.
 - **Structured error handling:** All non-2xx API responses throw `Ring0Error` with HTTP `status` and API error `code`.
 
 ## Installation
