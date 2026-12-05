@@ -259,6 +259,7 @@ function startMockApiServer(): Promise<MockApiServer> {
           stderr: "",
           duration_ms: 17,
           truncated: false,
+          timed_out: false,
         });
         return;
       }
@@ -1493,7 +1494,7 @@ describe("@ring0/sdk paginated org-wide lists", () => {
     assert.equal(urls.at(-1), "/api/v1/audit-logs?limit=200&offset=400");
   });
 
-  it("listAllGhaJobs forwards offset", async () => {
+  it("listAllGhaJobs forwards offset, status, repo, q, and sort filters", async () => {
     const urls: string[] = [];
     const client = new Ring0Client({
       apiUrl: "https://api.test",
@@ -1502,11 +1503,31 @@ describe("@ring0/sdk paginated org-wide lists", () => {
     });
     await client.listAllGhaJobs({ limit: 50, offset: 50 });
     assert.equal(urls.at(-1), "/api/v1/integrations/github-actions/jobs?limit=50&offset=50");
+
+    await client.listAllGhaJobs({
+      limit: 25,
+      offset: 0,
+      status: "failed",
+      repo: "acme/api",
+      q: "cargo",
+      sort: "active_first",
+    });
+    assert.equal(
+      urls.at(-1),
+      "/api/v1/integrations/github-actions/jobs?limit=25&offset=0&status=failed&repo=acme%2Fapi&q=cargo&sort=active_first",
+    );
   });
 });
 
 describe("@ring0/sdk exec client timeout", () => {
-  const execBody = { exit_code: 0, stdout: "ok\n", stderr: "", duration_ms: 5, truncated: false };
+  const execBody = {
+    exit_code: 0,
+    stdout: "ok\n",
+    stderr: "",
+    duration_ms: 5,
+    truncated: false,
+    timed_out: false,
+  };
 
   it("keeps headroom over the server default exec timeout when timeout_secs is omitted", async () => {
     // The server applies a 60 s default when timeout_secs is absent, so the client must not
@@ -1532,6 +1553,26 @@ describe("@ring0/sdk exec client timeout", () => {
     assert.equal(out.exit_code, 0);
   });
 
+  it("returns a command that ran past timeout_secs as a result with its captured output", async () => {
+    const client = new Ring0Client({
+      apiUrl: "https://api.test",
+      apiKey: VALID_KEY,
+      fetch: delayedJsonFetch(0, {
+        exit_code: 124,
+        stdout: "partial\n",
+        stderr: "command timed out after 1s\n",
+        duration_ms: 1004,
+        truncated: false,
+        timed_out: true,
+      }),
+    });
+    const out = await client.exec("sbx-1", "echo partial; sleep 5", { timeout_secs: 1 });
+    assert.equal(out.timed_out, true);
+    assert.equal(out.exit_code, 124);
+    assert.equal(out.stdout, "partial\n");
+    assert.equal(out.stderr, "command timed out after 1s\n");
+  });
+
   it("still applies the client timeout to non-exec requests", async () => {
     const client = new Ring0Client({
       apiUrl: "https://api.test",
@@ -1543,5 +1584,71 @@ describe("@ring0/sdk exec client timeout", () => {
       () => client.health(),
       (err: unknown) => err instanceof Ring0Error && err.code === "network_error",
     );
+  });
+});
+
+describe("@ring0/sdk streaming, retries, and AbortSignal", () => {
+  it("execStream returns raw SSE Response with Accept: text/event-stream", async () => {
+    let seenAccept = "";
+    let seenUrl = "";
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      seenUrl = String(input);
+      seenAccept = String((init?.headers as Record<string, string>)?.Accept ?? "");
+      return new Response("event: stdout\ndata: {\"chunk\":\"hi\"}\n\n", {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    };
+    const client = new Ring0Client({ apiUrl: "https://api.test", apiKey: VALID_KEY, fetch: mockFetch });
+    const res = await client.execStream("sbx-1", { cmd: "echo hi" });
+    assert.equal(seenUrl, "https://api.test/api/v1/sandboxes/sbx-1/commands/stream");
+    assert.equal(seenAccept, "text/event-stream");
+    assert.equal(res.status, 200);
+    assert.match(await res.text(), /event: stdout/);
+  });
+
+  it("retries retryable 503 responses on idempotent calls when retryAttempts > 1", async () => {
+    let calls = 0;
+    const mockFetch: typeof globalThis.fetch = async () => {
+      calls += 1;
+      if (calls < 3) {
+        return new Response(JSON.stringify({ error: "unavailable" }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+    const client = new Ring0Client({
+      apiUrl: "https://api.test",
+      apiKey: VALID_KEY,
+      retryAttempts: 3,
+      retryBaseMs: 5,
+      fetch: mockFetch,
+    });
+    const list = await client.listSandboxes();
+    assert.deepEqual(list, []);
+    assert.equal(calls, 3);
+  });
+
+  it("propagates caller AbortSignal cancellation", async () => {
+    const controller = new AbortController();
+    const mockFetch: typeof globalThis.fetch = async (_input, init) => {
+      return new Promise<Response>((_resolve, reject) => {
+        const sig = init?.signal;
+        if (sig?.aborted) {
+          reject(sig.reason);
+          return;
+        }
+        sig?.addEventListener("abort", () => reject(sig.reason), { once: true });
+      });
+    };
+    const client = new Ring0Client({ apiUrl: "https://api.test", apiKey: VALID_KEY, fetch: mockFetch });
+    const p = client.listSandboxes(controller.signal);
+    controller.abort(new Error("caller cancelled"));
+    await assert.rejects(() => p, /caller cancelled/);
   });
 });
