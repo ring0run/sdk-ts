@@ -1294,3 +1294,254 @@ describe("@ring0/sdk Ring0Client", () => {
     assert.deepEqual(deleted, { deleted: true, id: "gha-1" });
   });
 });
+
+/** Fetch stub that answers after `delayMs` unless the request signal aborts first. */
+function delayedJsonFetch(delayMs: number, body: unknown): typeof globalThis.fetch {
+  return (_input, init) =>
+    new Promise<Response>((resolve, reject) => {
+      const timer = setTimeout(() => resolve(Response.json(body)), delayMs);
+      init?.signal?.addEventListener("abort", () => {
+        clearTimeout(timer);
+        reject(init.signal?.reason);
+      });
+    });
+}
+
+describe("@ring0/sdk GitHub Actions integration responses as served by the live API", () => {
+  // The API serializes integration views flattened at the top level (serde flatten), not nested.
+  const flatView = {
+    id: "gha_a72c1a1ecf2b",
+    org_id: "org-1",
+    name: "acme-ci",
+    scope: "repo",
+    owner: "acme",
+    repo: "monorepo",
+    auth_mode: "pat",
+    selected_repos: [],
+    webhook_url: "https://api.ring0.run/api/v1/integrations/github-actions/gha_a72c1a1ecf2b/webhook",
+    has_github_token: true,
+    default_size: "micro",
+    required_labels: ["self-hosted", "ring0"],
+    enable_nested_kvm: false,
+    runner_group_id: 1,
+    runner_version: "2.338.2",
+    auto_terminate_on_complete: true,
+    enabled: true,
+    jobs_dispatched: 0,
+    jobs_completed: 0,
+    jobs_failed: 0,
+    created_at: "2026-12-05T06:51:08Z",
+    updated_at: "2026-12-05T06:51:08Z",
+  };
+  const job = { id: "ghj-1", integration_id: flatView.id, github_job_id: 9001, status: "completed" };
+
+  function flatApi(): typeof globalThis.fetch {
+    return async (input, init) => {
+      const method = init?.method ?? "GET";
+      const path = new URL(String(input)).pathname;
+      if (method === "POST" && path === "/api/v1/integrations/github-actions") {
+        return Response.json({ ...flatView, webhook_secret: "whsec_onetime" }, { status: 201 });
+      }
+      if (method === "GET" && path === `/api/v1/integrations/github-actions/${flatView.id}`) {
+        return Response.json({ ...flatView, jobs: [job] });
+      }
+      if (method === "PATCH" && path === `/api/v1/integrations/github-actions/${flatView.id}`) {
+        const body = JSON.parse(String(init?.body)) as { rotate_webhook_secret?: boolean };
+        return Response.json({
+          ...flatView,
+          enabled: false,
+          ...(body.rotate_webhook_secret ? { webhook_secret: "whsec_rotated" } : {}),
+        });
+      }
+      return Response.json({ error: "not_found", message: path }, { status: 404 });
+    };
+  }
+
+  const client = new Ring0Client({ apiUrl: "https://api.test", apiKey: VALID_KEY, fetch: flatApi() });
+
+  it("createGitHubActionsIntegration returns { integration, webhook_url, webhook_secret }", async () => {
+    const { integration, webhook_url, webhook_secret } = await client.createGitHubActionsIntegration({
+      name: "acme-ci",
+      scope: "repo",
+      owner: "acme",
+      repo: "monorepo",
+    });
+    assert.equal(integration.id, flatView.id);
+    assert.equal(integration.name, "acme-ci");
+    assert.equal(webhook_url, flatView.webhook_url);
+    assert.equal(webhook_secret, "whsec_onetime");
+    assert.equal(integration.webhook_secret, undefined);
+  });
+
+  it("getGitHubActionsIntegration returns { integration, jobs }", async () => {
+    const detail = await client.getGitHubActionsIntegration(flatView.id);
+    assert.equal(detail.integration.id, flatView.id);
+    assert.equal(detail.integration.jobs, undefined);
+    assert.equal(detail.jobs.length, 1);
+    assert.equal(detail.jobs[0]?.github_job_id, 9001);
+  });
+
+  it("updateGitHubActionsIntegration returns { integration } and surfaces a rotated webhook_secret", async () => {
+    const updated = await client.updateGitHubActionsIntegration(flatView.id, { enabled: false });
+    assert.equal(updated.integration.id, flatView.id);
+    assert.equal(updated.integration.enabled, false);
+    assert.equal(updated.webhook_secret, undefined);
+
+    const rotated = await client.updateGitHubActionsIntegration(flatView.id, {
+      rotate_webhook_secret: true,
+    });
+    assert.equal(rotated.integration.id, flatView.id);
+    assert.equal(rotated.webhook_secret, "whsec_rotated");
+    assert.equal(rotated.integration.webhook_secret, undefined);
+  });
+});
+
+describe("@ring0/sdk response types match live API payloads", () => {
+  function staticApi(routes: Record<string, unknown>): typeof globalThis.fetch {
+    return async (input) => {
+      const path = new URL(String(input)).pathname;
+      return path in routes
+        ? Response.json(routes[path])
+        : Response.json({ error: "not_found", message: path }, { status: 404 });
+    };
+  }
+
+  it("getConsoleOverview exposes the counts and nullable free-tier limit the API returns", async () => {
+    const client = new Ring0Client({
+      apiUrl: "https://api.test",
+      apiKey: VALID_KEY,
+      fetch: staticApi({
+        "/api/v1/console/overview": {
+          is_admin: false,
+          org: { id: "org-1", slug: "org-1", name: "org-1", plan: "pro" },
+          counts: {
+            sandboxes_total: 3,
+            running: 1,
+            hibernated: 1,
+            stopped: 1,
+            secrets: 2,
+            environments: 0,
+            snapshots: 4,
+            schedules: 0,
+            webhooks: 0,
+            ssh_keys: 1,
+            api_keys: 1,
+          },
+          billing: {
+            credits_remaining_usd: 99.5,
+            current_burn_rate_usd_per_hr: 0,
+            free_tier_weekly_used_secs: 0,
+            free_tier_weekly_limit_secs: null,
+          },
+          recent_audit_logs: [],
+        },
+      }),
+    });
+    const overview = await client.getConsoleOverview();
+    const total: number = overview.counts.sandboxes_total;
+    const running: number = overview.counts.running;
+    const hibernated: number = overview.counts.hibernated;
+    const stopped: number = overview.counts.stopped;
+    const limit: number | null | undefined = overview.billing.free_tier_weekly_limit_secs;
+    assert.deepEqual([total, running, hibernated, stopped], [3, 1, 1, 1]);
+    assert.equal(limit, null);
+  });
+
+  it("upsertEnvironment types secret_files as the redacted view the API returns", async () => {
+    const client = new Ring0Client({
+      apiUrl: "https://api.test",
+      apiKey: VALID_KEY,
+      fetch: staticApi({
+        "/api/v1/environments/env-1": {
+          name: "env-1",
+          repos: [],
+          env_vars: {},
+          secret_files: [{ path: "/root/.cfg", mode: 384, redacted: true }],
+          setup_script: "",
+          safe_for_third_parties: false,
+          created_at: "2026-12-05T06:44:44Z",
+          updated_at: "2026-12-05T06:44:44Z",
+        },
+      }),
+    });
+    const env = await client.upsertEnvironment("env-1", {
+      secret_files: [{ path: "/root/.cfg", content: "k=v", mode: 0o600 }],
+    });
+    const redacted: boolean | undefined = env.secret_files[0]?.redacted;
+    assert.equal(redacted, true);
+    assert.equal(env.secret_files[0]?.mode, 0o600);
+  });
+});
+
+describe("@ring0/sdk paginated org-wide lists", () => {
+  function recordingApi(urls: string[], body: unknown): typeof globalThis.fetch {
+    return async (input) => {
+      const url = new URL(String(input));
+      urls.push(`${url.pathname}${url.search}`);
+      return Response.json(body);
+    };
+  }
+
+  it("listAuditLogs forwards offset so entries beyond the 200-entry page cap are reachable", async () => {
+    const urls: string[] = [];
+    const client = new Ring0Client({
+      apiUrl: "https://api.test",
+      apiKey: VALID_KEY,
+      fetch: recordingApi(urls, { audit_logs: [], total: 450, limit: 200, offset: 400, has_more: false }),
+    });
+    await client.listAuditLogs({ limit: 200, offset: 400 });
+    assert.equal(urls.at(-1), "/api/v1/audit-logs?limit=200&offset=400");
+  });
+
+  it("listAllGhaJobs forwards offset", async () => {
+    const urls: string[] = [];
+    const client = new Ring0Client({
+      apiUrl: "https://api.test",
+      apiKey: VALID_KEY,
+      fetch: recordingApi(urls, []),
+    });
+    await client.listAllGhaJobs({ limit: 50, offset: 50 });
+    assert.equal(urls.at(-1), "/api/v1/integrations/github-actions/jobs?limit=50&offset=50");
+  });
+});
+
+describe("@ring0/sdk exec client timeout", () => {
+  const execBody = { exit_code: 0, stdout: "ok\n", stderr: "", duration_ms: 5, truncated: false };
+
+  it("keeps headroom over the server default exec timeout when timeout_secs is omitted", async () => {
+    // The server applies a 60 s default when timeout_secs is absent, so the client must not
+    // abort at its own (shorter or equal) request timeout while the command is still allowed to run.
+    const client = new Ring0Client({
+      apiUrl: "https://api.test",
+      apiKey: VALID_KEY,
+      timeoutMs: 50,
+      fetch: delayedJsonFetch(200, execBody),
+    });
+    const out = await client.exec("sbx-1", "sleep 59");
+    assert.equal(out.stdout, "ok\n");
+  });
+
+  it("treats timeout_secs 0 as the server default exec timeout", async () => {
+    const client = new Ring0Client({
+      apiUrl: "https://api.test",
+      apiKey: VALID_KEY,
+      timeoutMs: 50,
+      fetch: delayedJsonFetch(200, execBody),
+    });
+    const out = await client.exec("sbx-1", "sleep 59", { timeout_secs: 0 });
+    assert.equal(out.exit_code, 0);
+  });
+
+  it("still applies the client timeout to non-exec requests", async () => {
+    const client = new Ring0Client({
+      apiUrl: "https://api.test",
+      apiKey: VALID_KEY,
+      timeoutMs: 50,
+      fetch: delayedJsonFetch(200, { status: "ok", service: "ring0-api", version: "0" }),
+    });
+    await assert.rejects(
+      () => client.health(),
+      (err: unknown) => err instanceof Ring0Error && err.code === "network_error",
+    );
+  });
+});
