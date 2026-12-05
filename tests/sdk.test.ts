@@ -42,7 +42,7 @@ function startMockApiServer(): Promise<MockApiServer> {
     guest_ip: "198.51.100.2",
     ssh_command: "ring0 ssh sbx-a1b2c3d4e5",
     preview_base_url: "https://on.ring0.run/s/sbx-a1b2c3d4e5",
-    idle_hibernate_secs: 600,
+    idle_hibernate_secs: 0,
     hard_ttl_secs: 86400,
     last_state_change_unix: 1700000000,
     created_at: "2026-01-01T00:00:00Z",
@@ -153,7 +153,7 @@ function startMockApiServer(): Promise<MockApiServer> {
           sampleSandbox({
             id: "sbx-1",
             name: bodyJson?.name ?? "agent-1",
-            idle_hibernate_secs: bodyJson?.idle_hibernate_secs ?? 600,
+            idle_hibernate_secs: bodyJson?.idle_hibernate_secs ?? 0,
             hard_ttl_secs: bodyJson?.hard_ttl_secs ?? 86400,
           }),
         );
