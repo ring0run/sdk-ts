@@ -83,6 +83,16 @@ export interface SecretFileView {
   redacted: boolean;
 }
 
+export type TtlAction = "stop" | "hibernate" | "destroy";
+
+export type RunState =
+  | "running"
+  | "exited"
+  | "cancelled"
+  | "timed_out"
+  | "failed"
+  | "host_lost";
+
 export interface CreateSandboxRequest {
   name?: string;
   size?: SandboxSize;
@@ -93,22 +103,27 @@ export interface CreateSandboxRequest {
   third_party?: boolean;
   idle_hibernate_secs?: number;
   hard_ttl_secs?: number;
+  ttl_action?: TtlAction;
   env_vars?: Record<string, string>;
   secret_files?: SecretFileSpec[];
   setup_script?: string;
   ssh_authorized_keys?: string[];
   network_policy?: NetworkPolicy;
+  /** Caller-generated idempotency key (sent via `Idempotency-Key` header; 24h retention). */
+  idempotency_key?: string;
 }
 
 export interface UpdateSandboxRequest {
   name?: string;
   idle_hibernate_secs?: number;
   hard_ttl_secs?: number;
+  ttl_action?: TtlAction;
 }
 
 export interface RecoverSandboxRequest {
   snapshot_id: string;
   name?: string;
+  idempotency_key?: string;
 }
 
 export interface Sandbox {
@@ -125,6 +140,8 @@ export interface Sandbox {
   preview_base_url: string;
   idle_hibernate_secs: number;
   hard_ttl_secs: number;
+  ttl_action?: TtlAction;
+  cost_usd?: number;
   last_state_change_unix: number;
   created_at: string;
 }
@@ -198,6 +215,8 @@ export interface ForkRequest {
   name?: string;
   mode?: ForkMode;
   network_policy?: NetworkPolicy;
+  /** Caller-generated idempotency key (sent via `Idempotency-Key` header; 24h retention). */
+  idempotency_key?: string;
 }
 
 export interface StopRequest {
@@ -216,6 +235,81 @@ export interface ExecRequest {
   timeout_secs?: number;
   stdin?: string;
   max_output_bytes?: number;
+  /** Caller-generated idempotency key (sent via `Idempotency-Key` header; 24h retention). */
+  idempotency_key?: string;
+}
+
+export interface StartRunRequest {
+  cmd: string;
+  cwd?: string;
+  env?: Record<string, string>;
+  timeout_secs?: number;
+  max_output_bytes?: number;
+  /** Caller-generated idempotency key (sent via `Idempotency-Key` header; 24h retention). */
+  idempotency_key?: string;
+}
+
+export interface RunStatus {
+  run_id: string;
+  sandbox_id: string;
+  cmd: string;
+  cwd: string;
+  state: RunState;
+  exit_code: number | null;
+  started_at_unix: number;
+  finished_at_unix: number | null;
+  duration_ms: number;
+  total_bytes: number;
+  retained_from_offset: number;
+  truncated: boolean;
+  error: string | null;
+  output_retention_bytes: number;
+  output_retention_secs: number;
+  idempotency_retention_secs?: number;
+}
+
+export interface RunOutputChunk {
+  offset: number;
+  end_offset: number;
+  stream: "stdout" | "stderr";
+  data: string;
+  data_base64: string;
+}
+
+export interface RunOutputGap {
+  from_offset: number;
+  to_offset: number;
+  missing_bytes: number;
+  reason: string;
+}
+
+export interface ReadRunOutputOptions {
+  offset?: number;
+  limit?: number;
+  wait_ms?: number;
+}
+
+export interface ReadRunOutputResponse {
+  run: RunStatus;
+  chunks: RunOutputChunk[];
+  requested_offset: number;
+  next_offset: number;
+  retained_from_offset: number;
+  gap: RunOutputGap | null;
+  done: boolean;
+}
+
+export interface PreviewTokenRequest {
+  port?: number;
+  ttl_secs?: number;
+}
+
+export interface PreviewTokenResponse {
+  sandbox_id: string;
+  port: number;
+  token: string;
+  url: string;
+  expires_at_unix: number;
 }
 
 export interface ExecResponse {
@@ -1070,14 +1164,17 @@ export class Ring0Client {
       third_party: req.third_party,
       idle_hibernate_secs: req.idle_hibernate_secs,
       hard_ttl_secs: req.hard_ttl_secs,
+      ttl_action: req.ttl_action,
       env_vars: req.env_vars,
       secret_files: req.secret_files,
       setup_script: req.setup_script,
       ssh_authorized_keys: req.ssh_authorized_keys,
       network_policy: req.network_policy,
     });
+    const headers = req.idempotency_key ? { "Idempotency-Key": req.idempotency_key } : undefined;
     return this._request<Sandbox>("POST", "/sandboxes", {
       body: payload,
+      headers,
       signal,
       timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 120_000) : this.timeoutMs,
       retry: true,
@@ -1107,6 +1204,7 @@ export class Ring0Client {
       name: patch.name,
       idle_hibernate_secs: patch.idle_hibernate_secs,
       hard_ttl_secs: patch.hard_ttl_secs,
+      ttl_action: patch.ttl_action,
     });
     return this._request<Sandbox>("PATCH", `/sandboxes/${encodeURIComponent(id)}`, {
       body: payload,
@@ -1170,9 +1268,31 @@ export class Ring0Client {
       network_policy: opts.network_policy,
     });
     const hasBody = Object.keys(payload).length > 0;
+    const headers = opts.idempotency_key ? { "Idempotency-Key": opts.idempotency_key } : undefined;
     return this._request<Sandbox>("POST", `/sandboxes/${encodeURIComponent(id)}/fork`, {
       body: hasBody ? payload : undefined,
+      headers,
     });
+  }
+
+  /** POST /api/v1/sandboxes/{id}/preview-token */
+  async createPreviewToken(
+    id: string,
+    opts: PreviewTokenRequest = {},
+    signal?: AbortSignal,
+  ): Promise<PreviewTokenResponse> {
+    const payload = stripUndefined({
+      port: opts.port,
+      ttl_secs: opts.ttl_secs,
+    });
+    return this._request<PreviewTokenResponse>(
+      "POST",
+      `/sandboxes/${encodeURIComponent(id)}/preview-token`,
+      {
+        body: payload,
+        signal,
+      },
+    );
   }
 
   /** POST /api/v1/sandboxes/{id}/recover */
@@ -1263,11 +1383,79 @@ export class Ring0Client {
         ? Math.max(this.timeoutMs, (serverTimeoutSecs + 15) * 1000)
         : this.timeoutMs;
 
+    const headers = req.idempotency_key ? { "Idempotency-Key": req.idempotency_key } : undefined;
     return this._request<ExecResponse>("POST", `/sandboxes/${encodeURIComponent(id)}/commands`, {
       body: payload,
+      headers,
       timeoutMs,
       signal,
     });
+  }
+
+  /** POST /api/v1/sandboxes/{id}/runs (durable detached execution with cursor resume) */
+  async startRun(id: string, req: StartRunRequest, signal?: AbortSignal): Promise<RunStatus> {
+    const payload = stripUndefined({
+      cmd: req.cmd,
+      cwd: req.cwd,
+      env: req.env,
+      timeout_secs: req.timeout_secs,
+      max_output_bytes: req.max_output_bytes,
+    });
+    const headers = req.idempotency_key ? { "Idempotency-Key": req.idempotency_key } : undefined;
+    return this._request<RunStatus>("POST", `/sandboxes/${encodeURIComponent(id)}/runs`, {
+      body: payload,
+      headers,
+      signal,
+      retry: Boolean(req.idempotency_key),
+    });
+  }
+
+  /** GET /api/v1/sandboxes/{id}/runs */
+  async listRuns(id: string, signal?: AbortSignal): Promise<RunStatus[]> {
+    return this._request<RunStatus[]>("GET", `/sandboxes/${encodeURIComponent(id)}/runs`, {
+      signal,
+      retry: true,
+    });
+  }
+
+  /** GET /api/v1/sandboxes/{id}/runs/{run_id} */
+  async getRun(id: string, runId: string, signal?: AbortSignal): Promise<RunStatus> {
+    return this._request<RunStatus>(
+      "GET",
+      `/sandboxes/${encodeURIComponent(id)}/runs/${encodeURIComponent(runId)}`,
+      { signal, retry: true },
+    );
+  }
+
+  /** GET /api/v1/sandboxes/{id}/runs/{run_id}/output?offset=... */
+  async readRunOutput(
+    id: string,
+    runId: string,
+    opts: ReadRunOutputOptions = {},
+    signal?: AbortSignal,
+  ): Promise<ReadRunOutputResponse> {
+    return this._request<ReadRunOutputResponse>(
+      "GET",
+      `/sandboxes/${encodeURIComponent(id)}/runs/${encodeURIComponent(runId)}/output`,
+      {
+        query: {
+          offset: opts.offset,
+          limit: opts.limit,
+          wait_ms: opts.wait_ms,
+        },
+        signal,
+        retry: true,
+      },
+    );
+  }
+
+  /** POST /api/v1/sandboxes/{id}/runs/{run_id}/cancel */
+  async cancelRun(id: string, runId: string, signal?: AbortSignal): Promise<RunStatus> {
+    return this._request<RunStatus>(
+      "POST",
+      `/sandboxes/${encodeURIComponent(id)}/runs/${encodeURIComponent(runId)}/cancel`,
+      { body: {}, signal },
+    );
   }
 
   /** POST /api/v1/sandboxes/{id}/commands/stream (Server-Sent Events) */
