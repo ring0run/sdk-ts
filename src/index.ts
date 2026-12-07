@@ -11,13 +11,15 @@ const SERVER_DEFAULT_EXEC_TIMEOUT_SECS = 60;
 
 export type SandboxSize = "micro" | "small" | "default" | "large" | "xlarge";
 export type SandboxState = "creating" | "running" | "hibernated" | "stopped" | "error";
-export type OutboundMode = "open" | "deny" | "allow";
+export type OutboundMode = "open" | "deny" | "allow" | "learn";
 export type InboundMode = "ring0-only" | "open";
 export type ForkMode = "live_ram_and_disk" | "disk_only";
 export type WakeReason = "clean_hibernate" | "crash_rollback" | "live_fork";
 export type ScreenshotFormat = "png" | "webp";
+export type DesktopRecordTarget = "desktop" | "browser";
 export type SandboxMetricsRange = "1h" | "24h" | "7d";
 export type GitHubActionsScope = "repo" | "org";
+export type ApiKeyAutoScopeMode = "static" | "learning" | "locked";
 
 export interface CredentialRule {
   domain: string;
@@ -46,6 +48,38 @@ export interface ApprovalRule {
   path_prefix?: string;
   webhook_url?: string;
   timeout_secs?: number;
+  hibernate_after_secs?: number;
+}
+
+export interface GitPushRule {
+  id?: string;
+  domain: string;
+  repo_prefix?: string;
+  allow_ref_prefixes?: string[];
+  protected_refs?: string[];
+  require_approval_on_protected?: boolean;
+  require_approval_on_delete?: boolean;
+  approval_timeout_secs?: number;
+  approval_hibernate_after_secs?: number;
+  approval_webhook_url?: string;
+}
+
+export interface PostgresProxyRule {
+  id?: string;
+  host_alias?: string;
+  listen_port?: number;
+  upstream_host: string;
+  upstream_port?: number;
+  upstream_database?: string;
+  upstream_user?: string;
+  upstream_password?: string;
+  upstream_tls?: boolean;
+  dummy_user?: string;
+  dummy_password?: string;
+  mode?: "read_only" | "approve_writes" | "approve_destructive" | string;
+  approval_timeout_secs?: number;
+  approval_hibernate_after_secs?: number;
+  approval_webhook_url?: string;
 }
 
 export interface NetworkPolicy {
@@ -55,6 +89,101 @@ export interface NetworkPolicy {
   credentials?: CredentialRule[];
   budgets?: BudgetRule[];
   approvals?: ApprovalRule[];
+  git_rules?: GitPushRule[];
+  postgres_rules?: PostgresProxyRule[];
+  budget_group_id?: string | null;
+  learn_window_secs?: number | null;
+  learn_started_unix?: number | null;
+  learn_until_unix?: number | null;
+  auto_locked_unix?: number | null;
+  observed_domains?: string[];
+}
+
+export interface ObservedDomainEntry {
+  domain: string;
+  hits: number;
+  first_seen_unix: number;
+  last_seen_unix: number;
+  via_dns: boolean;
+  via_tls: boolean;
+}
+
+export interface BlockedDomainEntry {
+  domain: string;
+  hits: number;
+  last_blocked_unix: number;
+  reason: string;
+}
+
+export interface NetworkPolicyObservationResponse {
+  sandbox_id: string;
+  outbound: OutboundMode | string;
+  auto_locked: boolean;
+  learn_window_secs?: number | null;
+  learn_started_unix?: number | null;
+  learn_until_unix?: number | null;
+  auto_locked_unix?: number | null;
+  allow_domains: string[];
+  observed_domains: ObservedDomainEntry[];
+  blocked_domains: BlockedDomainEntry[];
+  suggested_wildcards: string[];
+}
+
+export interface LockNetworkPolicyRequest {
+  allow_domains?: string[];
+  include_domains?: string[];
+  allow_empty?: boolean;
+}
+
+export interface LockNetworkPolicyResponse {
+  sandbox_id: string;
+  outbound: OutboundMode | string;
+  allow_domains: string[];
+  auto_locked_unix?: number | null;
+}
+
+export interface AllowNetworkPolicyDomainResponse {
+  sandbox_id: string;
+  outbound: OutboundMode | string;
+  auto_locked?: boolean;
+  learn_window_secs?: number | null;
+  learn_started_unix?: number | null;
+  learn_until_unix?: number | null;
+  auto_locked_unix?: number | null;
+  domain: string;
+  allow_domains: string[];
+  observed_domains?: ObservedDomainEntry[];
+  blocked_domains?: BlockedDomainEntry[];
+  suggested_wildcards?: string[];
+  consolidated_count?: number;
+}
+
+export interface RelearnNetworkPolicyRequest {
+  window_secs?: number;
+  keep_allow_domains?: boolean;
+}
+
+export interface RelearnNetworkPolicyResponse {
+  sandbox_id: string;
+  outbound: OutboundMode | string;
+  learn_window_secs?: number | null;
+  allow_domains: string[];
+}
+
+export interface VolumeMountSpec {
+  volume: string;
+  revision?: string;
+  mount_path: string;
+  read_only?: boolean;
+}
+
+export interface SandboxAttachedVolume {
+  volume_id: string;
+  volume_slug: string;
+  revision: string;
+  mount_path: string;
+  read_only: boolean;
+  volume_index: number;
 }
 
 export interface HealthResponse {
@@ -109,6 +238,8 @@ export interface CreateSandboxRequest {
   setup_script?: string;
   ssh_authorized_keys?: string[];
   network_policy?: NetworkPolicy;
+  vlan?: string;
+  volumes?: VolumeMountSpec[];
   /** Caller-generated idempotency key (sent via `Idempotency-Key` header; 24h retention). */
   idempotency_key?: string;
 }
@@ -142,6 +273,12 @@ export interface Sandbox {
   hard_ttl_secs: number;
   ttl_action?: TtlAction;
   cost_usd?: number;
+  network_policy?: NetworkPolicy | null;
+  vlan_id?: string | null;
+  vlan_slug?: string | null;
+  vlan_ip?: string | null;
+  internal_dns?: string | null;
+  attached_volumes?: SandboxAttachedVolume[];
   last_state_change_unix: number;
   created_at: string;
 }
@@ -368,6 +505,8 @@ export interface PendingApproval {
   domain: string;
   path: string;
   created_unix: number;
+  hibernate_after_secs?: number;
+  hibernated?: boolean;
 }
 
 export interface ResolveApprovalRequest {
@@ -379,6 +518,68 @@ export interface ResolveApprovalResponse {
   resolved: boolean;
   approval_id: string;
   approved: boolean;
+  woke_sandbox?: boolean;
+  wake_ms?: number;
+}
+
+export interface BrowserStartRequest {
+  width?: number;
+  height?: number;
+  fps?: number;
+  profile_dir?: string;
+  url?: string;
+}
+
+export interface BrowserStartResponse {
+  sandbox_id: string;
+  websocket_port: number;
+  cdp_port: number;
+  display: string;
+  profile_dir?: string;
+  browser_url?: string;
+}
+
+export interface BrowserStopResponse {
+  stopped: boolean;
+}
+
+export interface DesktopRecordStartRequest {
+  target?: DesktopRecordTarget;
+  fps?: number;
+  output_path?: string;
+}
+
+export interface DesktopRecordStartResponse {
+  sandbox_id: string;
+  recording: boolean;
+  target: DesktopRecordTarget;
+  display: string;
+  output_path: string;
+  fps: number;
+  width: number;
+  height: number;
+  started_unix: number;
+}
+
+export interface DesktopRecordStopResponse {
+  sandbox_id: string;
+  stopped: boolean;
+  target: DesktopRecordTarget;
+  output_path: string;
+  size_bytes: number;
+  duration_ms: number;
+}
+
+export interface DesktopRecordStatusResponse {
+  sandbox_id: string;
+  recording: boolean;
+  target: DesktopRecordTarget;
+  display: string;
+  output_path: string;
+  fps: number;
+  started_unix: number;
+  duration_ms: number;
+  size_bytes: number;
 }
 
 export interface DesktopStartRequest {
@@ -578,12 +779,419 @@ export interface AddSshKeyRequest {
   public_key: string;
 }
 
+export interface WebhookView {
+  id: string;
+  url: string;
+  events: string[];
+  enabled: boolean;
+  secret?: string;
+  secret_prefix?: string;
+  created_at?: string;
+  last_delivery_at?: string | null;
+  last_status_code?: number | null;
+}
+
+export interface CreateWebhookRequest {
+  url: string;
+  events: string[];
+  enabled?: boolean;
+}
+
 export interface WebhookTestResult {
   webhook_id: string;
   delivered: boolean;
   http_status: number | null;
   latency_ms: number;
   error: string | null;
+}
+
+export interface ApiKeyView {
+  id: string;
+  org_id?: string;
+  name: string;
+  key_prefix: string;
+  key?: string;
+  plan?: string;
+  scopes?: string[];
+  is_admin?: boolean;
+  active?: boolean;
+  created_at?: string;
+  expires_at?: string | null;
+  revoked_at?: string | null;
+  last_used_at?: string | null;
+  auto_scope_mode?: ApiKeyAutoScopeMode;
+  auto_scope_window_days?: number | null;
+  auto_scope_started_at?: string | null;
+  auto_scope_lock_at?: string | null;
+  auto_scope_locked_at?: string | null;
+  observed_scopes?: string[];
+  auto_scope_initial_scopes?: string[];
+  last_denied_scope?: string | null;
+  last_denied_at?: string | null;
+}
+
+export interface CreateApiKeyRequest {
+  name: string;
+  scopes?: string[];
+  org_id?: string;
+  plan?: string;
+  expires_in_days?: number;
+  auto_scope_days?: number;
+  include_admin_scopes?: boolean;
+}
+
+export interface UpdateApiKeyScopesRequest {
+  scopes?: string[];
+  add_scopes?: string[];
+  remove_scopes?: string[];
+}
+
+export interface OrgSummaryView {
+  id: string;
+  slug: string;
+  name: string;
+  role: string;
+  is_primary: boolean;
+  is_active: boolean;
+  plan_tier: string;
+  billing_org_id?: string | null;
+  auto_attach_default_vlan: boolean;
+  running_sandboxes: number;
+  total_sandboxes: number;
+  current_burn_rate_usd_per_hr: number;
+  created_at?: string;
+}
+
+export interface OrgsListResponse {
+  active_org_id: string;
+  orgs: OrgSummaryView[];
+}
+
+export interface CreateOrgRequest {
+  name: string;
+}
+
+export interface UpdateOrgRequest {
+  name?: string;
+  auto_attach_default_vlan?: boolean;
+}
+
+export interface DeleteOrgResponse {
+  deleted: boolean;
+  org_id: string;
+  active_org_id: string;
+}
+
+export interface SetActiveOrgResponse {
+  active_org_id: string;
+  org: OrgSummaryView | null;
+  orgs: OrgSummaryView[];
+}
+
+export interface VlanMemberView {
+  sandbox_id: string;
+  name?: string | null;
+  state: SandboxState | string;
+  vlan_ip: string;
+  internal_dns: string;
+}
+
+export interface VlanView {
+  id: string;
+  org_id: string;
+  slug: string;
+  name: string;
+  cidr: string;
+  is_default: boolean;
+  member_count: number;
+  running_count: number;
+  members: VlanMemberView[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateVlanRequest {
+  name: string;
+  slug?: string;
+}
+
+export interface DeleteVlanResponse {
+  deleted: boolean;
+  vlan_id: string;
+  slug: string;
+}
+
+export interface DsseSignature {
+  keyid: string;
+  sig: string;
+}
+
+export interface DsseEnvelope {
+  payloadType: string;
+  payload: string;
+  signatures: DsseSignature[];
+}
+
+export interface ReceiptDomainObservation {
+  domain: string;
+  hits: number;
+  via_dns: boolean;
+  via_tls: boolean;
+}
+
+export interface ReceiptBlockedDomain {
+  domain: string;
+  count: number;
+}
+
+export interface ReceiptApprovalRecord {
+  approval_id: string;
+  decision: string;
+  actor: string;
+  reason: string;
+  decided_at: string;
+}
+
+export interface ReceiptEgressSummary {
+  outbound_mode: string;
+  raw_ip_egress_blocked: boolean;
+  observation_source?: string;
+  allowed_domains: string[];
+  observed_domains: ReceiptDomainObservation[];
+  blocked_domains: ReceiptBlockedDomain[];
+  credential_rules_count: number;
+  budget_rules_count: number;
+  approval_rules_count: number;
+  egress_bytes_total: number;
+}
+
+export interface ReceiptCallerClaims {
+  workspace_diff_sha256?: string | null;
+}
+
+export interface ExecutionReceiptPayload {
+  schema_version: string;
+  receipt_id: string;
+  issuer: string;
+  issued_at: string;
+  trigger: string;
+  org_id: string;
+  sandbox_id: string;
+  sandbox_name?: string | null;
+  node_id: string;
+  size: string;
+  generation: number;
+  state_at_issue: string;
+  base_snapshot?: string | null;
+  started_at: string;
+  ended_at: string;
+  active_secs: number;
+  compute_cost_usd: number;
+  egress: ReceiptEgressSummary;
+  approvals: ReceiptApprovalRecord[];
+  workspace_diff_sha256?: string | null;
+  caller_claims?: ReceiptCallerClaims | null;
+  parent_receipt_id?: string | null;
+}
+
+export interface SignedExecutionReceipt {
+  id: string;
+  org_id: string;
+  sandbox_id: string;
+  trigger: string;
+  key_id: string;
+  payload_sha256: string;
+  issued_at: string;
+  envelope: DsseEnvelope;
+  receipt: ExecutionReceiptPayload;
+}
+
+export interface IssueReceiptRequest {
+  workspace_diff_sha256?: string;
+}
+
+export interface VerifyReceiptResponse {
+  valid: boolean;
+  key_id: string;
+  payload_sha256: string;
+  receipt: ExecutionReceiptPayload;
+}
+
+export interface ReceiptJwk {
+  kty: string;
+  crv: string;
+  use?: string;
+  alg?: string;
+  kid: string;
+  x: string;
+}
+
+export interface ReceiptJwksResponse {
+  keys: ReceiptJwk[];
+}
+
+export interface RaceRecord {
+  id: string;
+  org_id: string;
+  source_sandbox_id: string;
+  name?: string | null;
+  status: "running" | "promoted" | "cancelled" | "budget_exceeded" | string;
+  budget_group_id: string;
+  max_compute_cost_usd?: number | null;
+  branch_ids: string[];
+  winner_sandbox_id?: string | null;
+  winner_receipt_id?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RaceView {
+  race: RaceRecord;
+  branches: Sandbox[];
+  total_compute_cost_usd: number;
+}
+
+export interface StartRaceRequest {
+  count: number;
+  name?: string;
+  mode?: ForkMode;
+  labels?: string[];
+  max_compute_cost_usd?: number;
+  budgets?: BudgetRule[];
+  network_policy?: NetworkPolicy;
+}
+
+export interface RaceBranchDiff {
+  sandbox_id: string;
+  name?: string | null;
+  state: string;
+  diff_source?: string;
+  diff_sha256?: string | null;
+  guest_reported_diff_sha256?: string | null;
+  status_short: string;
+  diff_text: string;
+  truncated: boolean;
+}
+
+export interface RaceDiffsResponse {
+  race_id: string;
+  path: string;
+  diffs: RaceBranchDiff[];
+}
+
+export interface PromoteRaceRequest {
+  winner_sandbox_id: string;
+  workspace_diff_sha256?: string;
+  keep_losers?: boolean;
+}
+
+export interface PromoteRaceResponse {
+  race: RaceRecord;
+  winner: Sandbox;
+  receipt?: SignedExecutionReceipt | null;
+  reaped_sandbox_ids: string[];
+  failed_reap_sandbox_ids?: string[];
+}
+
+export interface CancelRaceResponse {
+  race: RaceRecord;
+  reaped_sandbox_ids: string[];
+  failed_reap_sandbox_ids?: string[];
+}
+
+export interface StackMemberRecord {
+  service_name: string;
+  sandbox_id: string;
+}
+
+export interface StackRecord {
+  id: string;
+  org_id: string;
+  name: string;
+  vlan_id: string;
+  node_id: string;
+  parent_stack_id?: string | null;
+  members: StackMemberRecord[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StackMemberView {
+  service_name: string;
+  internal_hostname: string;
+  sandbox_id: string;
+  sandbox?: Sandbox | null;
+}
+
+export interface StackView {
+  stack: StackRecord;
+  vlan?: VlanView | null;
+  members: StackMemberView[];
+  hibernated_sandbox_ids?: string[];
+  woke_sandbox_ids?: string[];
+}
+
+export interface CreateStackServiceSpec {
+  name: string;
+  size?: SandboxSize;
+  region?: string;
+  nested_kvm?: boolean;
+  from_snapshot?: string;
+  env?: Record<string, string>;
+  network_policy?: NetworkPolicy;
+}
+
+export interface CreateStackRequest {
+  name: string;
+  services: CreateStackServiceSpec[];
+}
+
+export interface ForkStackRequest {
+  name?: string;
+  mode?: ForkMode;
+}
+
+export interface DeleteStackResponse {
+  deleted: boolean;
+  stack_id: string;
+  destroyed_sandbox_ids: string[];
+}
+
+export interface VolumeRevisionView {
+  revision: string;
+  source_sandbox_id?: string | null;
+  created_at: string;
+}
+
+export interface VolumeView {
+  id: string;
+  org_id: string;
+  name: string;
+  slug: string;
+  node_id: string;
+  region: string;
+  size_gib: number;
+  latest_revision: string;
+  revisions: VolumeRevisionView[];
+  attached_sandbox_ids?: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateVolumeRequest {
+  name: string;
+  size_gib?: number;
+  region?: string;
+}
+
+export interface SnapshotVolumeRequest {
+  sandbox_id: string;
+  revision?: string;
+}
+
+export interface DeleteVolumeResponse {
+  deleted: boolean;
+  volume_id: string;
 }
 
 export interface AuditLogRecord {
@@ -1170,6 +1778,8 @@ export class Ring0Client {
       setup_script: req.setup_script,
       ssh_authorized_keys: req.ssh_authorized_keys,
       network_policy: req.network_policy,
+      vlan: req.vlan,
+      volumes: req.volumes,
     });
     const headers = req.idempotency_key ? { "Idempotency-Key": req.idempotency_key } : undefined;
     return this._request<Sandbox>("POST", "/sandboxes", {
@@ -1608,6 +2218,66 @@ export class Ring0Client {
     );
   }
 
+  /** GET /api/v1/sandboxes/{id}/network-policy/observations */
+  async getNetworkPolicyObservations(
+    id: string,
+    signal?: AbortSignal,
+  ): Promise<NetworkPolicyObservationResponse> {
+    return this._request<NetworkPolicyObservationResponse>(
+      "GET",
+      `/sandboxes/${encodeURIComponent(id)}/network-policy/observations`,
+      { signal, retry: true },
+    );
+  }
+
+  /** POST /api/v1/sandboxes/{id}/network-policy/lock */
+  async lockNetworkPolicy(
+    id: string,
+    opts: LockNetworkPolicyRequest = {},
+    signal?: AbortSignal,
+  ): Promise<LockNetworkPolicyResponse> {
+    const payload = stripUndefined({
+      allow_domains: opts.allow_domains,
+      include_domains: opts.include_domains,
+      allow_empty: opts.allow_empty,
+    });
+    return this._request<LockNetworkPolicyResponse>(
+      "POST",
+      `/sandboxes/${encodeURIComponent(id)}/network-policy/lock`,
+      { body: payload, signal },
+    );
+  }
+
+  /** POST /api/v1/sandboxes/{id}/network-policy/allow-domain */
+  async allowNetworkPolicyDomain(
+    id: string,
+    domain: string,
+    signal?: AbortSignal,
+  ): Promise<AllowNetworkPolicyDomainResponse> {
+    return this._request<AllowNetworkPolicyDomainResponse>(
+      "POST",
+      `/sandboxes/${encodeURIComponent(id)}/network-policy/allow-domain`,
+      { body: { domain }, signal },
+    );
+  }
+
+  /** POST /api/v1/sandboxes/{id}/network-policy/relearn */
+  async relearnNetworkPolicy(
+    id: string,
+    opts: RelearnNetworkPolicyRequest = {},
+    signal?: AbortSignal,
+  ): Promise<RelearnNetworkPolicyResponse> {
+    const payload = stripUndefined({
+      window_secs: opts.window_secs,
+      keep_allow_domains: opts.keep_allow_domains,
+    });
+    return this._request<RelearnNetworkPolicyResponse>(
+      "POST",
+      `/sandboxes/${encodeURIComponent(id)}/network-policy/relearn`,
+      { body: payload, signal },
+    );
+  }
+
   /** GET /api/v1/approvals (org-wide pending approvals) */
   async listAllApprovals(): Promise<PendingApproval[]> {
     const data = await this._request<PendingApproval[] | ApprovalsListResponse>(
@@ -1728,6 +2398,73 @@ export class Ring0Client {
       {
         body: input,
       },
+    );
+  }
+
+  /** POST /api/v1/sandboxes/{id}/browser */
+  async startBrowser(id: string, opts: BrowserStartRequest = {}): Promise<BrowserStartResponse> {
+    const payload = stripUndefined({
+      width: opts.width,
+      height: opts.height,
+      fps: opts.fps,
+      profile_dir: opts.profile_dir,
+      url: opts.url,
+    });
+    const hasBody = Object.keys(payload).length > 0;
+    return this._request<BrowserStartResponse>(
+      "POST",
+      `/sandboxes/${encodeURIComponent(id)}/browser`,
+      { body: hasBody ? payload : undefined },
+    );
+  }
+
+  /** DELETE /api/v1/sandboxes/{id}/browser */
+  async stopBrowser(id: string): Promise<BrowserStopResponse> {
+    return this._request<BrowserStopResponse>(
+      "DELETE",
+      `/sandboxes/${encodeURIComponent(id)}/browser`,
+    );
+  }
+
+  /** POST /api/v1/sandboxes/{id}/desktop/record */
+  async startDesktopRecording(
+    id: string,
+    opts: DesktopRecordStartRequest = {},
+  ): Promise<DesktopRecordStartResponse> {
+    const payload = stripUndefined({
+      target: opts.target,
+      fps: opts.fps,
+      output_path: opts.output_path,
+    });
+    const hasBody = Object.keys(payload).length > 0;
+    return this._request<DesktopRecordStartResponse>(
+      "POST",
+      `/sandboxes/${encodeURIComponent(id)}/desktop/record`,
+      { body: hasBody ? payload : undefined },
+    );
+  }
+
+  /** DELETE /api/v1/sandboxes/{id}/desktop/record */
+  async stopDesktopRecording(
+    id: string,
+    target?: DesktopRecordTarget,
+  ): Promise<DesktopRecordStopResponse> {
+    return this._request<DesktopRecordStopResponse>(
+      "DELETE",
+      `/sandboxes/${encodeURIComponent(id)}/desktop/record`,
+      { query: { target } },
+    );
+  }
+
+  /** GET /api/v1/sandboxes/{id}/desktop/record */
+  async getDesktopRecordingStatus(
+    id: string,
+    target?: DesktopRecordTarget,
+  ): Promise<DesktopRecordStatusResponse> {
+    return this._request<DesktopRecordStatusResponse>(
+      "GET",
+      `/sandboxes/${encodeURIComponent(id)}/desktop/record`,
+      { query: { target }, retry: true },
     );
   }
 
@@ -1853,6 +2590,20 @@ export class Ring0Client {
   // Reusable Environments, SSH Keys, Webhooks & Audit Logs
   // -------------------------------------------------------------------------
 
+  /** GET /api/v1/environments */
+  async listEnvironments(): Promise<EnvironmentView[]> {
+    const data = await this._request<EnvironmentView[] | { environments?: EnvironmentView[] }>(
+      "GET",
+      "/environments",
+    );
+    return Array.isArray(data) ? data : (data?.environments ?? []);
+  }
+
+  /** GET /api/v1/environments/{name} */
+  async getEnvironment(name: string): Promise<EnvironmentView> {
+    return this._request<EnvironmentView>("GET", `/environments/${encodeURIComponent(name)}`);
+  }
+
   /** PUT /api/v1/environments/{name} */
   async upsertEnvironment(
     name: string,
@@ -1869,6 +2620,13 @@ export class Ring0Client {
     });
     return this._request<EnvironmentView>("PUT", `/environments/${encodeURIComponent(name)}`, {
       body: payload,
+    });
+  }
+
+  /** DELETE /api/v1/environments/{name} (204 No Content) */
+  async deleteEnvironment(name: string): Promise<void> {
+    await this._request<void>("DELETE", `/environments/${encodeURIComponent(name)}`, {
+      responseType: "empty",
     });
   }
 
@@ -1894,9 +2652,489 @@ export class Ring0Client {
     });
   }
 
+  /** GET /api/v1/webhooks */
+  async listWebhooks(): Promise<WebhookView[]> {
+    const data = await this._request<WebhookView[] | { webhooks?: WebhookView[] }>(
+      "GET",
+      "/webhooks",
+    );
+    return Array.isArray(data) ? data : (data?.webhooks ?? []);
+  }
+
+  /** POST /api/v1/webhooks */
+  async createWebhook(input: CreateWebhookRequest): Promise<WebhookView> {
+    const payload = stripUndefined({
+      url: input.url,
+      events: input.events,
+      enabled: input.enabled,
+    });
+    return this._request<WebhookView>("POST", "/webhooks", { body: payload });
+  }
+
+  /** POST /api/v1/webhooks/{id}/rotate */
+  async rotateWebhook(id: string): Promise<WebhookView> {
+    return this._request<WebhookView>("POST", `/webhooks/${encodeURIComponent(id)}/rotate`);
+  }
+
   /** POST /api/v1/webhooks/{id}/test */
   async testWebhook(id: string): Promise<WebhookTestResult> {
     return this._request<WebhookTestResult>("POST", `/webhooks/${encodeURIComponent(id)}/test`);
+  }
+
+  /** DELETE /api/v1/webhooks/{id} (204 No Content) */
+  async deleteWebhook(id: string): Promise<void> {
+    await this._request<void>("DELETE", `/webhooks/${encodeURIComponent(id)}`, {
+      responseType: "empty",
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // API Keys (including Auto-Scoping) & Organizations
+  // -------------------------------------------------------------------------
+
+  /** GET /api/v1/api-keys */
+  async listApiKeys(): Promise<ApiKeyView[]> {
+    const data = await this._request<ApiKeyView[] | { api_keys?: ApiKeyView[] }>(
+      "GET",
+      "/api-keys",
+    );
+    return Array.isArray(data) ? data : (data?.api_keys ?? []);
+  }
+
+  /** POST /api/v1/api-keys */
+  async createApiKey(input: CreateApiKeyRequest): Promise<ApiKeyView> {
+    const payload = stripUndefined({
+      name: input.name,
+      scopes: input.scopes,
+      org_id: input.org_id,
+      plan: input.plan,
+      expires_in_days: input.expires_in_days,
+      auto_scope_days: input.auto_scope_days,
+      include_admin_scopes: input.include_admin_scopes,
+    });
+    return this._request<ApiKeyView>("POST", "/api-keys", { body: payload });
+  }
+
+  /** POST /api/v1/api-keys/{id}/lock */
+  async lockApiKey(id: string, scopes?: string[]): Promise<ApiKeyView> {
+    const payload = stripUndefined({
+      scopes: scopes && scopes.length > 0 ? scopes : undefined,
+    });
+    return this._request<ApiKeyView>("POST", `/api-keys/${encodeURIComponent(id)}/lock`, {
+      body: payload,
+    });
+  }
+
+  /** POST /api/v1/api-keys/{id}/relearn */
+  async relearnApiKey(id: string, windowDays?: number): Promise<ApiKeyView> {
+    const payload = stripUndefined({
+      window_days: windowDays,
+    });
+    return this._request<ApiKeyView>("POST", `/api-keys/${encodeURIComponent(id)}/relearn`, {
+      body: payload,
+    });
+  }
+
+  /** PATCH /api/v1/api-keys/{id}/scopes */
+  async updateApiKeyScopes(id: string, req: UpdateApiKeyScopesRequest): Promise<ApiKeyView> {
+    const payload = stripUndefined({
+      scopes: req.scopes,
+      add_scopes: req.add_scopes,
+      remove_scopes: req.remove_scopes,
+    });
+    return this._request<ApiKeyView>("PATCH", `/api-keys/${encodeURIComponent(id)}/scopes`, {
+      body: payload,
+    });
+  }
+
+  /** DELETE /api/v1/api-keys/{id} (204 No Content) */
+  async revokeApiKey(id: string): Promise<void> {
+    await this._request<void>("DELETE", `/api-keys/${encodeURIComponent(id)}`, {
+      responseType: "empty",
+    });
+  }
+
+  /** GET /api/v1/orgs */
+  async listOrgs(): Promise<OrgsListResponse> {
+    return this._request<OrgsListResponse>("GET", "/orgs", { retry: true });
+  }
+
+  /** POST /api/v1/orgs */
+  async createOrg(req: CreateOrgRequest): Promise<OrgSummaryView> {
+    const res = await this._request<{ org: OrgSummaryView }>("POST", "/orgs", {
+      body: { name: req.name.trim() },
+    });
+    return res.org;
+  }
+
+  /** PATCH /api/v1/orgs/{id} */
+  async updateOrg(id: string, req: UpdateOrgRequest): Promise<OrgSummaryView> {
+    const payload = stripUndefined({
+      name: req.name,
+      auto_attach_default_vlan: req.auto_attach_default_vlan,
+    });
+    const res = await this._request<{ org: OrgSummaryView }>(
+      "PATCH",
+      `/orgs/${encodeURIComponent(id)}`,
+      { body: payload },
+    );
+    return res.org;
+  }
+
+  /** DELETE /api/v1/orgs/{id} */
+  async deleteOrg(idOrSlug: string): Promise<DeleteOrgResponse> {
+    return this._request<DeleteOrgResponse>("DELETE", `/orgs/${encodeURIComponent(idOrSlug)}`);
+  }
+
+  /** POST /api/v1/orgs/active */
+  async setActiveOrg(orgIdOrSlug: string): Promise<SetActiveOrgResponse> {
+    return this._request<SetActiveOrgResponse>("POST", "/orgs/active", {
+      body: { org_id: orgIdOrSlug.trim() },
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Private Networking VLANs
+  // -------------------------------------------------------------------------
+
+  /** GET /api/v1/vlans */
+  async listVlans(signal?: AbortSignal): Promise<VlanView[]> {
+    const res = await this._request<VlanView[] | { vlans?: VlanView[] }>("GET", "/vlans", {
+      signal,
+      retry: true,
+    });
+    return Array.isArray(res) ? res : (res?.vlans ?? []);
+  }
+
+  /** POST /api/v1/vlans */
+  async createVlan(req: CreateVlanRequest): Promise<VlanView> {
+    const payload = stripUndefined({
+      name: req.name.trim(),
+      slug: req.slug?.trim() || undefined,
+    });
+    const res = await this._request<VlanView | { vlan: VlanView }>("POST", "/vlans", {
+      body: payload,
+    });
+    return "vlan" in res ? res.vlan : res;
+  }
+
+  /** DELETE /api/v1/vlans/{id} */
+  async deleteVlan(idOrSlug: string): Promise<DeleteVlanResponse> {
+    return this._request<DeleteVlanResponse>("DELETE", `/vlans/${encodeURIComponent(idOrSlug)}`);
+  }
+
+  /** POST /api/v1/sandboxes/{id}/vlan */
+  async attachSandboxVlan(sandboxId: string, vlan: string): Promise<Sandbox> {
+    const res = await this._request<Sandbox | { sandbox: Sandbox }>(
+      "POST",
+      `/sandboxes/${encodeURIComponent(sandboxId)}/vlan`,
+      { body: { vlan: vlan.trim() } },
+    );
+    return "sandbox" in res ? res.sandbox : res;
+  }
+
+  /** DELETE /api/v1/sandboxes/{id}/vlan */
+  async detachSandboxVlan(sandboxId: string): Promise<Sandbox> {
+    const res = await this._request<Sandbox | { sandbox: Sandbox }>(
+      "DELETE",
+      `/sandboxes/${encodeURIComponent(sandboxId)}/vlan`,
+    );
+    return "sandbox" in res ? res.sandbox : res;
+  }
+
+  // -------------------------------------------------------------------------
+  // Signed Execution Receipts
+  // -------------------------------------------------------------------------
+
+  /** GET /api/v1/.well-known/ring0-receipt-keys.json (unauthenticated JWKS) */
+  async getReceiptJwks(signal?: AbortSignal): Promise<ReceiptJwksResponse> {
+    return this._request<ReceiptJwksResponse>("GET", "/.well-known/ring0-receipt-keys.json", {
+      auth: false,
+      signal,
+      retry: true,
+    });
+  }
+
+  /** GET /api/v1/receipts */
+  async listOrgReceipts(limit = 50, signal?: AbortSignal): Promise<SignedExecutionReceipt[]> {
+    const res = await this._request<
+      SignedExecutionReceipt[] | { receipts?: SignedExecutionReceipt[] }
+    >("GET", "/receipts", {
+      query: { limit: Math.max(1, Math.min(200, Math.round(limit))) },
+      signal,
+      retry: true,
+    });
+    return Array.isArray(res) ? res : (res?.receipts ?? []);
+  }
+
+  /** GET /api/v1/sandboxes/{id}/receipts */
+  async listSandboxReceipts(
+    sandboxId: string,
+    limit = 50,
+    signal?: AbortSignal,
+  ): Promise<SignedExecutionReceipt[]> {
+    const res = await this._request<
+      SignedExecutionReceipt[] | { receipts?: SignedExecutionReceipt[] }
+    >("GET", `/sandboxes/${encodeURIComponent(sandboxId)}/receipts`, {
+      query: { limit: Math.max(1, Math.min(200, Math.round(limit))) },
+      signal,
+      retry: true,
+    });
+    return Array.isArray(res) ? res : (res?.receipts ?? []);
+  }
+
+  /** GET /api/v1/receipts/{receipt_id} */
+  async getReceipt(receiptId: string, signal?: AbortSignal): Promise<SignedExecutionReceipt> {
+    return this._request<SignedExecutionReceipt>(
+      "GET",
+      `/receipts/${encodeURIComponent(receiptId)}`,
+      { signal, retry: true },
+    );
+  }
+
+  /** POST /api/v1/sandboxes/{id}/receipt */
+  async issueSandboxReceipt(
+    sandboxId: string,
+    req: IssueReceiptRequest = {},
+    signal?: AbortSignal,
+  ): Promise<SignedExecutionReceipt> {
+    const payload = stripUndefined({
+      workspace_diff_sha256: req.workspace_diff_sha256,
+    });
+    return this._request<SignedExecutionReceipt>(
+      "POST",
+      `/sandboxes/${encodeURIComponent(sandboxId)}/receipt`,
+      { body: payload, signal },
+    );
+  }
+
+  /** POST /api/v1/receipts/verify */
+  async verifyReceiptEnvelope(
+    envelope: DsseEnvelope,
+    signal?: AbortSignal,
+  ): Promise<VerifyReceiptResponse> {
+    return this._request<VerifyReceiptResponse>("POST", "/receipts/verify", {
+      body: { envelope },
+      signal,
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Speculative Branching (Races & Shared Tree Spend Caps)
+  // -------------------------------------------------------------------------
+
+  /** POST /api/v1/sandboxes/{id}/race */
+  async startRace(
+    sandboxId: string,
+    req: StartRaceRequest,
+    signal?: AbortSignal,
+  ): Promise<RaceView> {
+    const payload = stripUndefined({
+      count: req.count,
+      name: req.name,
+      mode: req.mode,
+      labels: req.labels,
+      max_compute_cost_usd: req.max_compute_cost_usd,
+      budgets: req.budgets,
+      network_policy: req.network_policy,
+    });
+    return this._request<RaceView>("POST", `/sandboxes/${encodeURIComponent(sandboxId)}/race`, {
+      body: payload,
+      signal,
+      timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 120_000) : this.timeoutMs,
+    });
+  }
+
+  /** GET /api/v1/races */
+  async listRaces(limit = 50, signal?: AbortSignal): Promise<RaceView[]> {
+    const res = await this._request<RaceView[] | { races?: RaceView[] }>("GET", "/races", {
+      query: { limit: Math.max(1, Math.min(200, Math.round(limit))) },
+      signal,
+      retry: true,
+    });
+    return Array.isArray(res) ? res : (res?.races ?? []);
+  }
+
+  /** GET /api/v1/races/{race_id} */
+  async getRace(raceId: string, signal?: AbortSignal): Promise<RaceView> {
+    return this._request<RaceView>("GET", `/races/${encodeURIComponent(raceId)}`, {
+      signal,
+      retry: true,
+    });
+  }
+
+  /** GET /api/v1/races/{race_id}/diffs */
+  async getRaceDiffs(
+    raceId: string,
+    path = "/workspace",
+    signal?: AbortSignal,
+  ): Promise<RaceDiffsResponse> {
+    return this._request<RaceDiffsResponse>("GET", `/races/${encodeURIComponent(raceId)}/diffs`, {
+      query: { path: path.trim() || "/workspace" },
+      signal,
+    });
+  }
+
+  /** POST /api/v1/races/{race_id}/promote */
+  async promoteRace(
+    raceId: string,
+    req: PromoteRaceRequest,
+    signal?: AbortSignal,
+  ): Promise<PromoteRaceResponse> {
+    const payload = stripUndefined({
+      winner_sandbox_id: req.winner_sandbox_id,
+      workspace_diff_sha256: req.workspace_diff_sha256,
+      keep_losers: req.keep_losers,
+    });
+    return this._request<PromoteRaceResponse>(
+      "POST",
+      `/races/${encodeURIComponent(raceId)}/promote`,
+      { body: payload, signal },
+    );
+  }
+
+  /** DELETE /api/v1/races/{race_id} */
+  async cancelRace(
+    raceId: string,
+    keepBranches = false,
+    signal?: AbortSignal,
+  ): Promise<CancelRaceResponse> {
+    return this._request<CancelRaceResponse>("DELETE", `/races/${encodeURIComponent(raceId)}`, {
+      query: keepBranches ? { keep_branches: true } : undefined,
+      signal,
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Forkable Multi-VM Stacks
+  // -------------------------------------------------------------------------
+
+  /** GET /api/v1/stacks */
+  async listStacks(signal?: AbortSignal): Promise<StackView[]> {
+    const res = await this._request<StackView[] | { stacks?: StackView[] }>("GET", "/stacks", {
+      signal,
+      retry: true,
+    });
+    return Array.isArray(res) ? res : (res?.stacks ?? []);
+  }
+
+  /** GET /api/v1/stacks/{stack_id} */
+  async getStack(stackId: string, signal?: AbortSignal): Promise<StackView> {
+    return this._request<StackView>("GET", `/stacks/${encodeURIComponent(stackId)}`, {
+      signal,
+      retry: true,
+    });
+  }
+
+  /** POST /api/v1/stacks */
+  async createStack(req: CreateStackRequest, signal?: AbortSignal): Promise<StackView> {
+    return this._request<StackView>("POST", "/stacks", {
+      body: {
+        name: req.name,
+        services: req.services,
+      },
+      signal,
+      timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 180_000) : this.timeoutMs,
+    });
+  }
+
+  /** POST /api/v1/stacks/{stack_id}/hibernate */
+  async hibernateStack(stackId: string, signal?: AbortSignal): Promise<StackView> {
+    return this._request<StackView>("POST", `/stacks/${encodeURIComponent(stackId)}/hibernate`, {
+      body: {},
+      signal,
+      timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 120_000) : this.timeoutMs,
+    });
+  }
+
+  /** POST /api/v1/stacks/{stack_id}/wake */
+  async wakeStack(stackId: string, signal?: AbortSignal): Promise<StackView> {
+    return this._request<StackView>("POST", `/stacks/${encodeURIComponent(stackId)}/wake`, {
+      body: {},
+      signal,
+      timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 120_000) : this.timeoutMs,
+    });
+  }
+
+  /** POST /api/v1/stacks/{stack_id}/fork */
+  async forkStack(
+    stackId: string,
+    req: ForkStackRequest = {},
+    signal?: AbortSignal,
+  ): Promise<StackView> {
+    const payload = stripUndefined({
+      name: req.name,
+      mode: req.mode,
+    });
+    return this._request<StackView>("POST", `/stacks/${encodeURIComponent(stackId)}/fork`, {
+      body: payload,
+      signal,
+      timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 180_000) : this.timeoutMs,
+    });
+  }
+
+  /** DELETE /api/v1/stacks/{stack_id} */
+  async deleteStack(stackId: string, signal?: AbortSignal): Promise<DeleteStackResponse> {
+    return this._request<DeleteStackResponse>("DELETE", `/stacks/${encodeURIComponent(stackId)}`, {
+      signal,
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Host-Side CoW Base Volumes
+  // -------------------------------------------------------------------------
+
+  /** GET /api/v1/volumes */
+  async listVolumes(signal?: AbortSignal): Promise<VolumeView[]> {
+    const res = await this._request<VolumeView[] | { volumes?: VolumeView[] }>("GET", "/volumes", {
+      signal,
+      retry: true,
+    });
+    return Array.isArray(res) ? res : (res?.volumes ?? []);
+  }
+
+  /** GET /api/v1/volumes/{id} */
+  async getVolume(idOrSlug: string, signal?: AbortSignal): Promise<VolumeView> {
+    return this._request<VolumeView>("GET", `/volumes/${encodeURIComponent(idOrSlug)}`, {
+      signal,
+      retry: true,
+    });
+  }
+
+  /** POST /api/v1/volumes */
+  async createVolume(req: CreateVolumeRequest, signal?: AbortSignal): Promise<VolumeView> {
+    const payload = stripUndefined({
+      name: req.name,
+      size_gib: req.size_gib,
+      region: req.region,
+    });
+    return this._request<VolumeView>("POST", "/volumes", { body: payload, signal });
+  }
+
+  /** POST /api/v1/volumes/{id}/snapshot */
+  async snapshotVolume(
+    idOrSlug: string,
+    req: SnapshotVolumeRequest,
+    signal?: AbortSignal,
+  ): Promise<VolumeView> {
+    const payload = stripUndefined({
+      sandbox_id: req.sandbox_id,
+      revision: req.revision,
+    });
+    return this._request<VolumeView>("POST", `/volumes/${encodeURIComponent(idOrSlug)}/snapshot`, {
+      body: payload,
+      signal,
+      timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 180_000) : this.timeoutMs,
+    });
+  }
+
+  /** DELETE /api/v1/volumes/{id} */
+  async deleteVolume(idOrSlug: string, signal?: AbortSignal): Promise<DeleteVolumeResponse> {
+    return this._request<DeleteVolumeResponse>(
+      "DELETE",
+      `/volumes/${encodeURIComponent(idOrSlug)}`,
+      { signal },
+    );
   }
 
   /** GET /api/v1/audit-logs */

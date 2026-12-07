@@ -1652,3 +1652,361 @@ describe("@ring0/sdk streaming, retries, and AbortSignal", () => {
     await assert.rejects(() => p, /caller cancelled/);
   });
 });
+
+describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies, VLANs, orgs, keys, browser/recording", () => {
+  it("supports receipts, races, stacks, volumes, and approval hibernation fields", async () => {
+    const calls: Array<{ method: string; url: string; auth?: string; body?: Record<string, unknown> }> = [];
+    const sampleReceipt = {
+      id: "rcpt-01",
+      org_id: "org-1",
+      sandbox_id: "sbx-1",
+      trigger: "manual",
+      key_id: "r0-ed25519-test",
+      payload_sha256: "abc123",
+      issued_at: "2026-12-07T00:00:00Z",
+      envelope: {
+        payloadType: "application/vnd.ring0.execution-receipt+json",
+        payload: "e30=",
+        signatures: [{ keyid: "r0-ed25519-test", sig: "sig-b64" }],
+      },
+      receipt: {
+        schema_version: "1",
+        receipt_id: "rcpt-01",
+        issuer: "https://api.ring0.run",
+        issued_at: "2026-12-07T00:00:00Z",
+        trigger: "manual",
+        org_id: "org-1",
+        sandbox_id: "sbx-1",
+        node_id: "ny2-01",
+        size: "default",
+        generation: 2,
+        state_at_issue: "running",
+        started_at: "2026-12-07T00:00:00Z",
+        ended_at: "2026-12-07T00:01:00Z",
+        active_secs: 60,
+        compute_cost_usd: 0.01,
+        egress: {
+          outbound_mode: "allow",
+          raw_ip_egress_blocked: true,
+          allowed_domains: ["api.github.com"],
+          observed_domains: [{ domain: "api.github.com", hits: 3, via_dns: true, via_tls: true }],
+          blocked_domains: [],
+          credential_rules_count: 1,
+          budget_rules_count: 1,
+          approval_rules_count: 1,
+          egress_bytes_total: 4096,
+        },
+        approvals: [],
+      },
+    };
+    const sampleSbx = {
+      id: "sbx-1",
+      name: "agent-1",
+      size: "default",
+      region: "us-east",
+      state: "running",
+      nested_kvm: false,
+      generation: 1,
+      node_id: "ny2-01",
+      ssh_command: "ring0 ssh sbx-1",
+      preview_base_url: "https://on.ring0.run/s/sbx-1",
+      idle_hibernate_secs: 0,
+      hard_ttl_secs: 86400,
+      last_state_change_unix: 1700000000,
+      created_at: "2026-12-07T00:00:00Z",
+      attached_volumes: [
+        {
+          volume_id: "vol-1",
+          volume_slug: "monorepo",
+          revision: "v1",
+          mount_path: "/workspace",
+          read_only: false,
+          volume_index: 0,
+        },
+      ],
+    };
+    const sampleRace = {
+      race: {
+        id: "race-1",
+        org_id: "org-1",
+        source_sandbox_id: "sbx-1",
+        name: "fix-auth",
+        status: "running",
+        budget_group_id: "bg-1",
+        max_compute_cost_usd: 2.5,
+        branch_ids: ["sbx-b1", "sbx-b2"],
+        created_at: "2026-12-07T00:00:00Z",
+        updated_at: "2026-12-07T00:00:00Z",
+      },
+      branches: [sampleSbx],
+      total_compute_cost_usd: 0.12,
+    };
+    const sampleStack = {
+      stack: {
+        id: "stk-1",
+        org_id: "org-1",
+        name: "staging",
+        vlan_id: "vlan-1",
+        node_id: "ny2-01",
+        members: [{ service_name: "agent", sandbox_id: "sbx-1" }],
+        created_at: "2026-12-07T00:00:00Z",
+        updated_at: "2026-12-07T00:00:00Z",
+      },
+      members: [
+        {
+          service_name: "agent",
+          internal_hostname: "agent.internal",
+          sandbox_id: "sbx-1",
+          sandbox: sampleSbx,
+        },
+      ],
+    };
+    const sampleVolume = {
+      id: "vol-1",
+      org_id: "org-1",
+      name: "monorepo",
+      slug: "monorepo",
+      node_id: "ny2-01",
+      region: "us-east",
+      size_gib: 50,
+      latest_revision: "v2",
+      revisions: [{ revision: "v2", source_sandbox_id: "sbx-1", created_at: "2026-12-07T00:00:00Z" }],
+      attached_sandbox_ids: ["sbx-1"],
+      created_at: "2026-12-07T00:00:00Z",
+      updated_at: "2026-12-07T00:00:00Z",
+    };
+
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const u = new URL(String(input));
+      const method = init?.method ?? "GET";
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+      calls.push({ method, url: u.pathname + u.search, auth: headers.Authorization, body });
+
+      const json = (data: unknown, status = 200) =>
+        new Response(JSON.stringify(data), {
+          status,
+          headers: { "Content-Type": "application/json" },
+        });
+
+      if (u.pathname === "/api/v1/.well-known/ring0-receipt-keys.json") {
+        return json({ keys: [{ kty: "OKP", crv: "Ed25519", kid: "r0-ed25519-test", x: "pub" }] });
+      }
+      if (method === "POST" && u.pathname === "/api/v1/sandboxes") return json(sampleSbx, 201);
+      if (method === "POST" && u.pathname === "/api/v1/sandboxes/sbx-1/approvals/apr-1") {
+        return json({ resolved: true, approval_id: "apr-1", approved: true, woke_sandbox: true, wake_ms: 340 });
+      }
+      if (method === "POST" && u.pathname === "/api/v1/sandboxes/sbx-1/receipt") return json(sampleReceipt, 201);
+      if (method === "GET" && u.pathname === "/api/v1/sandboxes/sbx-1/receipts") return json({ receipts: [sampleReceipt] });
+      if (method === "GET" && u.pathname === "/api/v1/receipts") return json({ receipts: [sampleReceipt] });
+      if (method === "GET" && u.pathname === "/api/v1/receipts/rcpt-01") return json(sampleReceipt);
+      if (method === "POST" && u.pathname === "/api/v1/receipts/verify") {
+        return json({ valid: true, key_id: "r0-ed25519-test", payload_sha256: "abc123", receipt: sampleReceipt.receipt });
+      }
+      if (method === "POST" && u.pathname === "/api/v1/sandboxes/sbx-1/race") return json(sampleRace, 201);
+      if (method === "GET" && u.pathname === "/api/v1/races") return json({ races: [sampleRace] });
+      if (method === "GET" && u.pathname === "/api/v1/races/race-1") return json(sampleRace);
+      if (method === "GET" && u.pathname === "/api/v1/races/race-1/diffs") {
+        return json({ race_id: "race-1", path: "/workspace", diffs: [] });
+      }
+      if (method === "POST" && u.pathname === "/api/v1/races/race-1/promote") {
+        return json({ race: sampleRace.race, winner: sampleSbx, receipt: sampleReceipt, reaped_sandbox_ids: ["sbx-b2"] });
+      }
+      if (method === "DELETE" && u.pathname === "/api/v1/races/race-1") {
+        return json({ race: sampleRace.race, reaped_sandbox_ids: [] });
+      }
+      if (method === "POST" && u.pathname === "/api/v1/stacks") return json(sampleStack, 201);
+      if (method === "GET" && u.pathname === "/api/v1/stacks") return json({ stacks: [sampleStack] });
+      if (method === "GET" && u.pathname === "/api/v1/stacks/stk-1") return json(sampleStack);
+      if (method === "POST" && u.pathname === "/api/v1/stacks/stk-1/hibernate") return json(sampleStack);
+      if (method === "POST" && u.pathname === "/api/v1/stacks/stk-1/wake") return json(sampleStack);
+      if (method === "POST" && u.pathname === "/api/v1/stacks/stk-1/fork") return json(sampleStack, 201);
+      if (method === "DELETE" && u.pathname === "/api/v1/stacks/stk-1") {
+        return json({ deleted: true, stack_id: "stk-1", destroyed_sandbox_ids: ["sbx-1"] });
+      }
+      if (method === "POST" && u.pathname === "/api/v1/volumes") return json(sampleVolume, 201);
+      if (method === "GET" && u.pathname === "/api/v1/volumes") return json({ volumes: [sampleVolume] });
+      if (method === "GET" && u.pathname === "/api/v1/volumes/monorepo") return json(sampleVolume);
+      if (method === "POST" && u.pathname === "/api/v1/volumes/monorepo/snapshot") return json(sampleVolume);
+      if (method === "DELETE" && u.pathname === "/api/v1/volumes/monorepo") {
+        return json({ deleted: true, volume_id: "vol-1" });
+      }
+      return json({ error: "not_found" }, 404);
+    };
+
+    const client = new Ring0Client({ apiUrl: "https://api.test", apiKey: VALID_KEY, fetch: mockFetch });
+
+    // Create sandbox with CoW volumes, VLAN, hibernate-on-approval-hold, and wire rules
+    const sbx = await client.createSandbox({
+      name: "agent-1",
+      vlan: "staging",
+      volumes: [{ volume: "monorepo", revision: "v1", mount_path: "/workspace" }],
+      network_policy: {
+        outbound: "allow",
+        allow_domains: ["github.com"],
+        approvals: [{ id: "deploy", domain: "api.prod.example", hibernate_after_secs: 60 }],
+        git_rules: [{ domain: "github.com", protected_refs: ["refs/heads/main"] }],
+        postgres_rules: [
+          {
+            upstream_host: "db.internal",
+            upstream_database: "staging",
+            upstream_user: "readonly",
+            upstream_password: "secret:PG_PASS",
+            upstream_tls: true,
+            mode: "approve_writes",
+          },
+        ],
+        budget_group_id: "bg-1",
+      },
+    });
+    assert.equal(sbx.attached_volumes?.[0]?.volume_slug, "monorepo");
+    assert.equal((calls.at(-1)?.body?.volumes as unknown[])?.length, 1);
+
+    // Hibernate-on-approval-hold resolution metadata
+    const resolved = await client.resolveApproval("sbx-1", "apr-1", { approved: true });
+    assert.equal(resolved.woke_sandbox, true);
+    assert.equal(resolved.wake_ms, 340);
+
+    // Receipts (JWKS must be unauthenticated)
+    const jwks = await client.getReceiptJwks();
+    assert.equal(jwks.keys[0]?.kid, "r0-ed25519-test");
+    assert.equal(calls.at(-1)?.auth, undefined);
+    const issued = await client.issueSandboxReceipt("sbx-1", { workspace_diff_sha256: "deadbeef" });
+    assert.equal(issued.id, "rcpt-01");
+    assert.equal((await client.listSandboxReceipts("sbx-1", 10)).length, 1);
+    assert.equal((await client.listOrgReceipts(20)).length, 1);
+    assert.equal((await client.getReceipt("rcpt-01")).key_id, "r0-ed25519-test");
+    const verified = await client.verifyReceiptEnvelope(issued.envelope);
+    assert.equal(verified.valid, true);
+
+    // Races
+    const race = await client.startRace("sbx-1", { count: 2, name: "fix-auth", max_compute_cost_usd: 2.5 });
+    assert.equal(race.race.id, "race-1");
+    assert.equal((await client.listRaces(10)).length, 1);
+    assert.equal((await client.getRace("race-1")).total_compute_cost_usd, 0.12);
+    const diffs = await client.getRaceDiffs("race-1", "/workspace/app");
+    assert.equal(diffs.race_id, "race-1");
+    assert.equal(calls.at(-1)?.url, "/api/v1/races/race-1/diffs?path=%2Fworkspace%2Fapp");
+    const promoted = await client.promoteRace("race-1", { winner_sandbox_id: "sbx-b1" });
+    assert.equal(promoted.reaped_sandbox_ids[0], "sbx-b2");
+    await client.cancelRace("race-1", true);
+    assert.equal(calls.at(-1)?.url, "/api/v1/races/race-1?keep_branches=true");
+
+    // Stacks
+    const stack = await client.createStack({
+      name: "staging",
+      services: [{ name: "agent", size: "default" }],
+    });
+    assert.equal(stack.stack.id, "stk-1");
+    assert.equal((await client.listStacks()).length, 1);
+    assert.equal((await client.getStack("stk-1")).members[0]?.internal_hostname, "agent.internal");
+    await client.hibernateStack("stk-1");
+    await client.wakeStack("stk-1");
+    await client.forkStack("stk-1", { name: "staging-copy", mode: "live_ram_and_disk" });
+    const delStack = await client.deleteStack("stk-1");
+    assert.equal(delStack.deleted, true);
+
+    // Volumes
+    const vol = await client.createVolume({ name: "monorepo", size_gib: 50 });
+    assert.equal(vol.slug, "monorepo");
+    assert.equal((await client.listVolumes()).length, 1);
+    assert.equal((await client.getVolume("monorepo")).latest_revision, "v2");
+    await client.snapshotVolume("monorepo", { sandbox_id: "sbx-1", revision: "v2" });
+    const delVol = await client.deleteVolume("monorepo");
+    assert.equal(delVol.deleted, true);
+  });
+
+  it("supports auto-tighten policy, VLANs, browser/recording, environments, webhooks, API keys, and orgs", async () => {
+    const seen: string[] = [];
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const u = new URL(String(input));
+      const method = init?.method ?? "GET";
+      seen.push(`${method} ${u.pathname}${u.search}`);
+      const json = (data: unknown, status = 200) =>
+        new Response(JSON.stringify(data), {
+          status,
+          headers: { "Content-Type": "application/json" },
+        });
+      if (method === "DELETE" && (u.pathname.startsWith("/api/v1/environments/") || u.pathname.startsWith("/api/v1/webhooks/") || u.pathname.startsWith("/api/v1/api-keys/"))) {
+        return new Response(null, { status: 204 });
+      }
+      if (u.pathname.endsWith("/observations")) {
+        return json({ sandbox_id: "sbx-1", outbound: "learn", auto_locked: false, allow_domains: [], observed_domains: [], blocked_domains: [], suggested_wildcards: [] });
+      }
+      if (u.pathname.endsWith("/lock") && u.pathname.includes("/network-policy/")) {
+        return json({ sandbox_id: "sbx-1", outbound: "allow", allow_domains: ["api.github.com"] });
+      }
+      if (u.pathname.endsWith("/allow-domain")) {
+        return json({ sandbox_id: "sbx-1", outbound: "allow", domain: "*.github.com", allow_domains: ["*.github.com"] });
+      }
+      if (u.pathname.endsWith("/relearn") && u.pathname.includes("/network-policy/")) {
+        return json({ sandbox_id: "sbx-1", outbound: "learn", learn_window_secs: 3600, allow_domains: [] });
+      }
+      if (u.pathname.endsWith("/browser")) {
+        return method === "POST"
+          ? json({ sandbox_id: "sbx-1", websocket_port: 6081, cdp_port: 9222, display: ":100" })
+          : json({ stopped: true });
+      }
+      if (u.pathname.endsWith("/desktop/record")) {
+        return json({ sandbox_id: "sbx-1", recording: method !== "DELETE", stopped: method === "DELETE", target: "desktop", display: ":99", output_path: "/tmp/rec.mp4", fps: 30, width: 1280, height: 720, started_unix: 1, duration_ms: 500, size_bytes: 1024 });
+      }
+      if (u.pathname === "/api/v1/vlans") {
+        return method === "GET"
+          ? json({ vlans: [{ id: "v-1", org_id: "o-1", slug: "default", name: "Default", cidr: "10.90.0.0/24", is_default: true, member_count: 0, running_count: 0, members: [], created_at: "", updated_at: "" }] })
+          : json({ vlan: { id: "v-2", org_id: "o-1", slug: "mesh", name: "Mesh", cidr: "10.90.1.0/24", is_default: false, member_count: 0, running_count: 0, members: [], created_at: "", updated_at: "" } }, 201);
+      }
+      if (u.pathname === "/api/v1/vlans/mesh") return json({ deleted: true, vlan_id: "v-2", slug: "mesh" });
+      if (u.pathname === "/api/v1/sandboxes/sbx-1/vlan") return json({ sandbox: { id: "sbx-1", size: "default", region: "us-east", state: "running", nested_kvm: false, generation: 1, node_id: "n-1", ssh_command: "", preview_base_url: "", idle_hibernate_secs: 0, hard_ttl_secs: 86400, last_state_change_unix: 0, created_at: "" } });
+      if (u.pathname === "/api/v1/environments") return json([]);
+      if (u.pathname === "/api/v1/environments/dev") return json({ name: "dev", repos: [], env_vars: {}, secret_files: [], setup_script: "", safe_for_third_parties: false, created_at: "", updated_at: "" });
+      if (u.pathname === "/api/v1/webhooks") return method === "GET" ? json([]) : json({ id: "wh-1", url: "https://example.com/hook", events: ["approval.required"], enabled: true }, 201);
+      if (u.pathname === "/api/v1/webhooks/wh-1/rotate") return json({ id: "wh-1", url: "https://example.com/hook", events: ["approval.required"], enabled: true, secret: "whsec_new" });
+      if (u.pathname === "/api/v1/api-keys") return method === "GET" ? json([]) : json({ id: "k-1", name: "ci", key_prefix: "r0_1234", auto_scope_mode: "learning" }, 201);
+      if (u.pathname.startsWith("/api/v1/api-keys/k-1/")) return json({ id: "k-1", name: "ci", key_prefix: "r0_1234", auto_scope_mode: "locked", scopes: ["sandboxes:read"] });
+      if (u.pathname === "/api/v1/orgs") return method === "GET" ? json({ active_org_id: "o-1", orgs: [] }) : json({ org: { id: "o-2", slug: "team", name: "Team", role: "owner", is_primary: false, is_active: false, plan_tier: "pro", auto_attach_default_vlan: true, running_sandboxes: 0, total_sandboxes: 0, current_burn_rate_usd_per_hr: 0 } }, 201);
+      if (u.pathname === "/api/v1/orgs/o-2") return method === "PATCH" ? json({ org: { id: "o-2", slug: "team", name: "Team 2", role: "owner", is_primary: false, is_active: false, plan_tier: "pro", auto_attach_default_vlan: false, running_sandboxes: 0, total_sandboxes: 0, current_burn_rate_usd_per_hr: 0 } }) : json({ deleted: true, org_id: "o-2", active_org_id: "o-1" });
+      if (u.pathname === "/api/v1/orgs/active") return json({ active_org_id: "o-2", org: null, orgs: [] });
+      return json({ error: "not_found" }, 404);
+    };
+
+    const client = new Ring0Client({ apiUrl: "https://api.test", apiKey: VALID_KEY, fetch: mockFetch });
+    await client.getNetworkPolicyObservations("sbx-1");
+    await client.lockNetworkPolicy("sbx-1", { include_domains: ["api.github.com"] });
+    await client.allowNetworkPolicyDomain("sbx-1", "*.github.com");
+    await client.relearnNetworkPolicy("sbx-1", { window_secs: 3600 });
+    await client.startBrowser("sbx-1", { url: "https://example.com" });
+    await client.stopBrowser("sbx-1");
+    await client.startDesktopRecording("sbx-1", { target: "desktop", fps: 30 });
+    await client.getDesktopRecordingStatus("sbx-1", "desktop");
+    await client.stopDesktopRecording("sbx-1", "desktop");
+    await client.listVlans();
+    await client.createVlan({ name: "Mesh", slug: "mesh" });
+    await client.attachSandboxVlan("sbx-1", "mesh");
+    await client.detachSandboxVlan("sbx-1");
+    await client.deleteVlan("mesh");
+    await client.listEnvironments();
+    await client.getEnvironment("dev");
+    await client.deleteEnvironment("dev");
+    await client.listWebhooks();
+    await client.createWebhook({ url: "https://example.com/hook", events: ["approval.required"] });
+    await client.rotateWebhook("wh-1");
+    await client.deleteWebhook("wh-1");
+    await client.listApiKeys();
+    await client.createApiKey({ name: "ci", auto_scope_days: 7 });
+    await client.lockApiKey("k-1", ["sandboxes:read"]);
+    await client.relearnApiKey("k-1", 7);
+    await client.updateApiKeyScopes("k-1", { add_scopes: ["sandboxes:exec"] });
+    await client.revokeApiKey("k-1");
+    await client.listOrgs();
+    await client.createOrg({ name: "Team" });
+    await client.updateOrg("o-2", { name: "Team 2", auto_attach_default_vlan: false });
+    await client.setActiveOrg("o-2");
+    await client.deleteOrg("o-2");
+
+    assert.ok(seen.includes("GET /api/v1/sandboxes/sbx-1/network-policy/observations"));
+    assert.ok(seen.includes("POST /api/v1/sandboxes/sbx-1/browser"));
+    assert.ok(seen.includes("DELETE /api/v1/sandboxes/sbx-1/desktop/record?target=desktop"));
+    assert.ok(seen.includes("POST /api/v1/api-keys/k-1/lock"));
+    assert.ok(seen.includes("POST /api/v1/orgs/active"));
+  });
+});
