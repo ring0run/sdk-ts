@@ -701,6 +701,7 @@ export interface PlanView {
   max_stack_services: number;
   audit_retention_days: number;
   idle_cleanup_days?: number | null;
+  shared_slack_support?: boolean;
 }
 
 export interface BillingPlansResponse {

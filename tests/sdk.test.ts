@@ -1992,6 +1992,7 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
               max_stack_services: 3,
               audit_retention_days: 7,
               idle_cleanup_days: 14,
+              shared_slack_support: false,
             },
           ],
         });
@@ -2006,6 +2007,7 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
     assert.equal(plans.plans[0].max_stored_sandboxes, 5);
     assert.equal(plans.plans[0].max_active_vcpus, 4);
     assert.equal(plans.plans[0].max_volume_total_gib, 10);
+    assert.equal(plans.plans[0].shared_slack_support, false);
     await client.getNetworkPolicyObservations("sbx-1");
     await client.lockNetworkPolicy("sbx-1", { include_domains: ["api.github.com"] });
     await client.allowNetworkPolicyDomain("sbx-1", "*.github.com");
