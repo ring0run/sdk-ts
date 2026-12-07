@@ -677,8 +677,53 @@ export interface LedgerEntry {
   reason: string;
 }
 
+export type PlanTier = "free" | "indie" | "pro" | "scale";
+
+export interface PlanView {
+  id: PlanTier;
+  name: string;
+  monthly_price_usd: number;
+  included_credits_usd: number;
+  credits_recurring: boolean;
+  max_concurrent_sandboxes: number;
+  max_stored_sandboxes: number;
+  max_active_vcpus?: number | null;
+  max_active_ram_mib?: number | null;
+  max_size: SandboxSize;
+  allow_xlarge: boolean;
+  allowed_sizes: SandboxSize[];
+  max_manual_snapshots: number;
+  max_snapshot_storage_mib: number;
+  max_volumes: number;
+  max_volume_size_gib: number;
+  max_volume_total_gib: number;
+  max_race_branches: number;
+  max_stack_services: number;
+  audit_retention_days: number;
+  idle_cleanup_days?: number | null;
+}
+
+export interface BillingPlansResponse {
+  current_plan: PlanTier;
+  plans: PlanView[];
+}
+
 export interface BalanceSummary {
+  org_id?: string;
+  billing_org_id?: string | null;
+  billing_org_name?: string | null;
+  plan_tier?: PlanTier;
+  max_concurrent_sandboxes?: number;
+  max_stored_sandboxes?: number;
+  max_active_vcpus?: number | null;
+  max_active_ram_mib?: number | null;
+  active_vcpus?: number;
+  active_ram_mib?: number;
+  stored_sandboxes?: number;
+  allow_xlarge?: boolean;
   starting_credits_usd: number;
+  granted_credits_usd?: number;
+  total_credits_usd?: number;
   spent_usd: number;
   settled_spent_usd: number;
   accrued_unsettled_usd: number;
@@ -688,6 +733,8 @@ export interface BalanceSummary {
   stopped_sandboxes: number;
   current_burn_rate_usd_per_hr: number;
   total_running_secs: number;
+  free_active_secs_this_week?: number;
+  free_weekly_limit_secs?: number | null;
   per_sandbox: SandboxUsage[];
   recent_entries: LedgerEntry[];
 }
@@ -1228,6 +1275,7 @@ export interface ConsoleOrgSummary {
   plan?: string;
   max_concurrent_sandboxes?: number;
   allow_xlarge?: boolean;
+  entitlements?: PlanView;
   [key: string]: unknown;
 }
 
@@ -1249,8 +1297,15 @@ export interface ConsoleResourceCounts {
 export interface ConsoleBillingSummary {
   credits_remaining_usd: number;
   current_burn_rate_usd_per_hr: number;
+  active_vcpus?: number;
+  active_ram_mib?: number;
+  max_active_vcpus?: number | null;
+  max_active_ram_mib?: number | null;
+  stored_sandboxes?: number;
+  max_stored_sandboxes?: number;
+  billing_org_id?: string | null;
+  billing_org_name?: string | null;
   free_tier_weekly_used_secs?: number;
-  /** `null` on paid plans without a weekly free-tier cap. */
   free_tier_weekly_limit_secs?: number | null;
   [key: string]: unknown;
 }
@@ -1744,6 +1799,11 @@ export class Ring0Client {
   /** GET /api/v1/console/overview */
   async getConsoleOverview(): Promise<ConsoleOverview> {
     return this._request<ConsoleOverview>("GET", "/console/overview");
+  }
+
+  /** GET /api/v1/billing/plans (unauthenticated) */
+  async getBillingPlans(): Promise<BillingPlansResponse> {
+    return this._request<BillingPlansResponse>("GET", "/billing/plans", { auth: false });
   }
 
   /** GET /api/v1/billing/balance */

@@ -1966,10 +1966,46 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
       if (u.pathname === "/api/v1/orgs") return method === "GET" ? json({ active_org_id: "o-1", orgs: [] }) : json({ org: { id: "o-2", slug: "team", name: "Team", role: "owner", is_primary: false, is_active: false, plan_tier: "pro", auto_attach_default_vlan: true, running_sandboxes: 0, total_sandboxes: 0, current_burn_rate_usd_per_hr: 0 } }, 201);
       if (u.pathname === "/api/v1/orgs/o-2") return method === "PATCH" ? json({ org: { id: "o-2", slug: "team", name: "Team 2", role: "owner", is_primary: false, is_active: false, plan_tier: "pro", auto_attach_default_vlan: false, running_sandboxes: 0, total_sandboxes: 0, current_burn_rate_usd_per_hr: 0 } }) : json({ deleted: true, org_id: "o-2", active_org_id: "o-1" });
       if (u.pathname === "/api/v1/orgs/active") return json({ active_org_id: "o-2", org: null, orgs: [] });
+      if (u.pathname === "/api/v1/billing/plans") {
+        return json({
+          current_plan: "free",
+          plans: [
+            {
+              id: "free",
+              name: "Free",
+              monthly_price_usd: 0,
+              included_credits_usd: 2,
+              credits_recurring: false,
+              max_concurrent_sandboxes: 3,
+              max_stored_sandboxes: 5,
+              max_active_vcpus: 4,
+              max_active_ram_mib: 8192,
+              max_size: "default",
+              allow_xlarge: false,
+              allowed_sizes: ["micro", "small", "default"],
+              max_manual_snapshots: 3,
+              max_snapshot_storage_mib: 15360,
+              max_volumes: 1,
+              max_volume_size_gib: 10,
+              max_volume_total_gib: 10,
+              max_race_branches: 2,
+              max_stack_services: 3,
+              audit_retention_days: 7,
+              idle_cleanup_days: 14,
+            },
+          ],
+        });
+      }
       return json({ error: "not_found" }, 404);
     };
 
     const client = new Ring0Client({ apiUrl: "https://api.test", apiKey: VALID_KEY, fetch: mockFetch });
+    const plans = await client.getBillingPlans();
+    assert.equal(plans.current_plan, "free");
+    assert.equal(plans.plans[0].included_credits_usd, 2);
+    assert.equal(plans.plans[0].max_stored_sandboxes, 5);
+    assert.equal(plans.plans[0].max_active_vcpus, 4);
+    assert.equal(plans.plans[0].max_volume_total_gib, 10);
     await client.getNetworkPolicyObservations("sbx-1");
     await client.lockNetworkPolicy("sbx-1", { include_domains: ["api.github.com"] });
     await client.allowNetworkPolicyDomain("sbx-1", "*.github.com");
