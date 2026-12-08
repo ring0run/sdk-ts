@@ -1977,7 +1977,7 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
               id: "free",
               name: "Free",
               monthly_price_usd: 0,
-              included_credits_usd: 2,
+              included_credits_usd: 5,
               credits_recurring: false,
               max_concurrent_sandboxes: 3,
               max_stored_sandboxes: 5,
@@ -1991,8 +1991,13 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
               max_volumes: 1,
               max_volume_size_gib: 10,
               max_volume_total_gib: 10,
-              max_race_branches: 2,
-              max_stack_services: 3,
+              max_rewind_checkpoints: 4,
+              max_forensic_storage_mib: 10240,
+              max_debug_artifacts: 2,
+              max_debug_artifact_ttl_hours: 24,
+              max_vcr_cassettes: 25,
+              max_vcr_storage_mib: 250,
+              max_sleeping_storage_mib: 25600,
               audit_retention_days: 7,
               idle_cleanup_days: 14,
               shared_slack_support: false,
@@ -2006,10 +2011,14 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
     const client = new Ring0Client({ apiUrl: "https://api.test", apiKey: VALID_KEY, fetch: mockFetch });
     const plans = await client.getBillingPlans();
     assert.equal(plans.current_plan, "free");
-    assert.equal(plans.plans[0].included_credits_usd, 2);
+    assert.equal(plans.plans[0].included_credits_usd, 5);
     assert.equal(plans.plans[0].max_stored_sandboxes, 5);
     assert.equal(plans.plans[0].max_active_vcpus, 4);
     assert.equal(plans.plans[0].max_volume_total_gib, 10);
+    assert.equal(plans.plans[0].max_forensic_storage_mib, 10240);
+    assert.equal(plans.plans[0].max_debug_artifacts, 2);
+    assert.equal(plans.plans[0].max_vcr_cassettes, 25);
+    assert.equal(plans.plans[0].max_sleeping_storage_mib, 25600);
     assert.equal(plans.plans[0].shared_slack_support, false);
     await client.getNetworkPolicyObservations("sbx-1");
     await client.lockNetworkPolicy("sbx-1", { include_domains: ["api.github.com"] });

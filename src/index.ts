@@ -777,8 +777,13 @@ export interface PlanView {
   max_volumes: number;
   max_volume_size_gib: number;
   max_volume_total_gib: number;
-  max_race_branches: number;
-  max_stack_services: number;
+  max_rewind_checkpoints: number;
+  max_forensic_storage_mib: number;
+  max_debug_artifacts: number;
+  max_debug_artifact_ttl_hours: number;
+  max_vcr_cassettes: number;
+  max_vcr_storage_mib: number;
+  max_sleeping_storage_mib: number;
   audit_retention_days: number;
   idle_cleanup_days?: number | null;
   shared_slack_support?: boolean;
@@ -801,6 +806,11 @@ export interface BalanceSummary {
   active_vcpus?: number;
   active_ram_mib?: number;
   stored_sandboxes?: number;
+  forensic_storage_mib?: number;
+  vcr_storage_mib?: number;
+  sleeping_storage_mib?: number;
+  active_debug_artifacts?: number;
+  vcr_cassettes_count?: number;
   allow_xlarge?: boolean;
   starting_credits_usd: number;
   granted_credits_usd?: number;
@@ -1090,7 +1100,7 @@ export interface ReceiptEgressSummary {
   credential_rules_count: number;
   budget_rules_count: number;
   approval_rules_count: number;
-  egress_bytes_total: number;
+  egress_bytes_total?: number | null;
 }
 
 export interface ReceiptCallerClaims {
@@ -1146,6 +1156,7 @@ export interface ExecutionReceiptPayload {
   caller_claims?: ReceiptCallerClaims | null;
   parent_receipt_id?: string | null;
   debug_artifact?: ReceiptDebugArtifact | null;
+  debug_artifact_refused_reason?: string | null;
 }
 
 export interface SignedExecutionReceipt {
