@@ -1,6 +1,6 @@
 {
   "name": "@ring0/sdk",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Zero-dependency TypeScript SDK for the ring0.run microVM Control Plane API.",
   "homepage": "https://ring0.run",
   "repository": {
