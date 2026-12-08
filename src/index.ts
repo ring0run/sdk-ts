@@ -1463,6 +1463,139 @@ export interface DeleteGitHubActionsIntegrationResponse {
   id: string;
 }
 
+export interface PromptSandboxRequest {
+  prompt: string;
+  agent?: "echo" | "claude" | "codex" | "opencode" | "shell" | string;
+  thread_id?: string;
+  model?: string;
+  cwd?: string;
+  env?: Record<string, string>;
+  timeout_secs?: number;
+}
+
+export interface CreateEnvironmentRequest extends UpsertEnvironmentRequest {
+  name: string;
+  default_vlan_id?: string;
+}
+
+export interface OAuthGrantView {
+  id: string;
+  client_id: string;
+  client_name: string;
+  user_email: string;
+  org_id: string;
+  scopes: string[];
+  resource: string;
+  created_at_unix: number;
+  last_used_at_unix?: number | null;
+}
+
+export interface RevokeOAuthGrantResponse {
+  revoked: boolean;
+  id: string;
+  client_name?: string;
+}
+
+export interface GitHubAppInstallation {
+  id: number;
+  installation_id?: number;
+  account_login: string;
+  account_type: string;
+  account_avatar_url?: string | null;
+  repository_selection?: string;
+  repositories_count?: number;
+  suspended?: boolean;
+  linked?: boolean;
+}
+
+export interface GitHubAppStatus {
+  configured: boolean;
+  app_slug?: string | null;
+  app_name?: string | null;
+  install_url?: string | null;
+  install_state?: string | null;
+  installations: GitHubAppInstallation[];
+}
+
+export interface GitHubAppRepo {
+  id: number;
+  name: string;
+  full_name: string;
+  private: boolean;
+  default_branch?: string;
+  html_url?: string;
+}
+
+export interface GitHubAppInstallationRepos {
+  installation_id: number;
+  account_login?: string;
+  link_token?: string | null;
+  repositories: GitHubAppRepo[];
+}
+
+export interface LinkGitHubAppInstallationRequest {
+  installation_id: number;
+  install_state?: string;
+  code?: string;
+  link_token?: string;
+  name?: string;
+  default_size?: SandboxSize;
+  required_labels?: string[];
+  selected_repos?: string[];
+  cache_snapshot_id?: string;
+  enable_nested_kvm?: boolean;
+  runner_group_id?: number;
+  runner_version?: string;
+  auto_terminate_on_complete?: boolean;
+}
+
+export interface LinkGitHubAppInstallationResponse {
+  integration: GitHubActionsIntegration;
+  webhook_url?: string;
+  webhook_secret?: string;
+}
+
+export interface AuthMeResponse {
+  authenticated?: boolean;
+  user?: Record<string, unknown> | null;
+  org?: Record<string, unknown> | null;
+  orgs?: OrgSummaryView[];
+  is_admin?: boolean;
+  scopes?: string[];
+  auth_kind?: string;
+}
+
+export interface BillingCheckoutRequest {
+  plan?: PlanTier;
+  topup_usd?: number;
+  success_url?: string;
+  cancel_url?: string;
+}
+
+export interface BillingCheckoutResponse {
+  url: string;
+  session_id?: string;
+}
+
+export interface BillingPortalRequest {
+  return_url?: string;
+}
+
+export interface BillingPortalResponse {
+  url: string;
+}
+
+export interface RawRequestOptions {
+  body?: unknown;
+  query?: Record<string, string | number | boolean | undefined>;
+  headers?: Record<string, string>;
+  auth?: boolean;
+  responseType?: "json" | "bytes" | "empty" | "raw";
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  retry?: boolean;
+}
+
 export interface Ring0ClientOptions {
   apiUrl?: string;
   edgeUrl?: string;
@@ -3351,6 +3484,180 @@ export class Ring0Client {
       "GET",
       `/integrations/github-actions/jobs/${encodeURIComponent(jobId)}`,
     );
+  }
+  /**
+   * Execute a raw typed request against the ring0.run Control Plane API (`/api/v1{path}`).
+   */
+  async rawRequest<T = unknown>(
+    method: string,
+    path: string,
+    opts: RawRequestOptions = {},
+  ): Promise<T> {
+    return this._request<T>(method, path, opts);
+  }
+
+  /** GET /api/v1/auth/me */
+  async getMe(signal?: AbortSignal): Promise<AuthMeResponse> {
+    return this._request<AuthMeResponse>("GET", "/auth/me", { signal });
+  }
+
+  /** POST /api/v1/billing/checkout */
+  async createBillingCheckout(
+    req: BillingCheckoutRequest,
+    signal?: AbortSignal,
+  ): Promise<BillingCheckoutResponse> {
+    const payload = stripUndefined({
+      plan: req.plan,
+      topup_usd: req.topup_usd,
+      success_url: req.success_url,
+      cancel_url: req.cancel_url,
+    });
+    return this._request<BillingCheckoutResponse>("POST", "/billing/checkout", {
+      body: payload,
+      signal,
+    });
+  }
+
+  /** POST /api/v1/billing/portal */
+  async createBillingPortal(
+    req: BillingPortalRequest = {},
+    signal?: AbortSignal,
+  ): Promise<BillingPortalResponse> {
+    const payload = stripUndefined({
+      return_url: req.return_url,
+    });
+    return this._request<BillingPortalResponse>("POST", "/billing/portal", {
+      body: payload,
+      signal,
+    });
+  }
+
+  /** POST /api/v1/sandboxes/{id}/prompt (Server-Sent Events) */
+  async promptSandbox(
+    id: string,
+    req: PromptSandboxRequest,
+    signal?: AbortSignal,
+  ): Promise<Response> {
+    const payload = stripUndefined({
+      prompt: req.prompt,
+      agent: req.agent,
+      thread_id: req.thread_id,
+      model: req.model,
+      cwd: req.cwd,
+      env: req.env,
+      timeout_secs: req.timeout_secs,
+    });
+    const timeoutMs =
+      typeof req.timeout_secs === "number" && req.timeout_secs > 0
+        ? Math.max(this.timeoutMs, (req.timeout_secs + 15) * 1000)
+        : 0;
+    return this._request<Response>("POST", `/sandboxes/${encodeURIComponent(id)}/prompt`, {
+      body: payload,
+      headers: { Accept: "text/event-stream" },
+      responseType: "raw",
+      timeoutMs,
+      signal,
+    });
+  }
+
+  /** POST /api/v1/environments */
+  async createEnvironment(
+    req: CreateEnvironmentRequest,
+    signal?: AbortSignal,
+  ): Promise<EnvironmentView> {
+    const payload = stripUndefined({
+      name: req.name,
+      repos: req.repos,
+      env_vars: req.env_vars,
+      secret_files: req.secret_files,
+      setup_script: req.setup_script,
+      safe_for_third_parties: req.safe_for_third_parties,
+      network_policy: req.network_policy,
+      default_vlan_id: req.default_vlan_id,
+    });
+    return this._request<EnvironmentView>("POST", "/environments", {
+      body: payload,
+      signal,
+    });
+  }
+
+  /** GET /api/v1/oauth/grants */
+  async listOAuthGrants(signal?: AbortSignal): Promise<OAuthGrantView[]> {
+    const data = await this._request<OAuthGrantView[] | { grants?: OAuthGrantView[] }>(
+      "GET",
+      "/oauth/grants",
+      { signal },
+    );
+    return Array.isArray(data) ? data : (data?.grants ?? []);
+  }
+
+  /** DELETE /api/v1/oauth/grants/{id} */
+  async revokeOAuthGrant(
+    grantId: string,
+    signal?: AbortSignal,
+  ): Promise<RevokeOAuthGrantResponse> {
+    const res = await this._request<RevokeOAuthGrantResponse | undefined>(
+      "DELETE",
+      `/oauth/grants/${encodeURIComponent(grantId)}`,
+      { signal },
+    );
+    return res ?? { revoked: true, id: grantId };
+  }
+
+  /** GET /api/v1/integrations/github-app/status */
+  async getGitHubAppStatus(signal?: AbortSignal): Promise<GitHubAppStatus> {
+    return this._request<GitHubAppStatus>("GET", "/integrations/github-app/status", { signal });
+  }
+
+  /** GET /api/v1/integrations/github-app/installations/{installation_id}/repos */
+  async listGitHubAppInstallationRepos(
+    installationId: number,
+    query: { install_state?: string; code?: string } = {},
+    signal?: AbortSignal,
+  ): Promise<GitHubAppInstallationRepos> {
+    return this._request<GitHubAppInstallationRepos>(
+      "GET",
+      `/integrations/github-app/installations/${encodeURIComponent(String(installationId))}/repos`,
+      {
+        query: {
+          install_state: query.install_state,
+          code: query.code,
+        },
+        signal,
+      },
+    );
+  }
+
+  /** POST /api/v1/integrations/github-app/installations/link */
+  async linkGitHubAppInstallation(
+    req: LinkGitHubAppInstallationRequest,
+    signal?: AbortSignal,
+  ): Promise<LinkGitHubAppInstallationResponse> {
+    const payload = stripUndefined({
+      installation_id: req.installation_id,
+      install_state: req.install_state,
+      code: req.code,
+      link_token: req.link_token,
+      name: req.name,
+      default_size: req.default_size,
+      required_labels: req.required_labels,
+      selected_repos: req.selected_repos,
+      cache_snapshot_id: req.cache_snapshot_id,
+      enable_nested_kvm: req.enable_nested_kvm,
+      runner_group_id: req.runner_group_id,
+      runner_version: req.runner_version,
+      auto_terminate_on_complete: req.auto_terminate_on_complete,
+    });
+    const data = await this._request<Record<string, unknown>>(
+      "POST",
+      "/integrations/github-app/installations/link",
+      { body: payload, signal },
+    );
+    return {
+      integration: unwrapGhaIntegration(data),
+      webhook_url: typeof data.webhook_url === "string" ? data.webhook_url : undefined,
+      webhook_secret: typeof data.webhook_secret === "string" ? data.webhook_secret : undefined,
+    };
   }
 }
 

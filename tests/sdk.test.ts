@@ -1,7 +1,10 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   DEFAULT_API_URL,
   DEFAULT_EDGE_URL,
@@ -2046,5 +2049,126 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
     assert.ok(seen.includes("DELETE /api/v1/sandboxes/sbx-1/desktop/record?target=desktop"));
     assert.ok(seen.includes("POST /api/v1/api-keys/k-1/lock"));
     assert.ok(seen.includes("POST /api/v1/orgs/active"));
+  });
+
+  it("supports OAuth grants, billing checkout/portal, getMe, promptSandbox, createEnvironment, GitHub App endpoints, and 100% parity with canonical MCP catalog", async () => {
+    const seen: string[] = [];
+    const client = new Ring0Client({
+      apiUrl: "http://127.0.0.1:1",
+      apiKey: "k-test",
+      fetch: async (input, init) => {
+        const url = new URL(String(input));
+        const method = init?.method ?? "GET";
+        seen.push(`${method} ${url.pathname}`);
+        if (url.pathname === "/api/v1/sandboxes/sbx-1/prompt") {
+          return new Response("event: done\ndata: {\"ok\":true}\n\n", {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        }
+        const ok = (body: unknown) =>
+          new Response(JSON.stringify(body), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        if (url.pathname === "/api/v1/auth/me") return ok({ authenticated: true, auth_kind: "api_key" });
+        if (url.pathname === "/api/v1/billing/checkout") return ok({ url: "https://checkout.stripe.com/s_1" });
+        if (url.pathname === "/api/v1/billing/portal") return ok({ url: "https://billing.stripe.com/p_1" });
+        if (url.pathname === "/api/v1/environments") return ok({ name: "ci-env" });
+        if (url.pathname === "/api/v1/oauth/grants") {
+          return ok({
+            grants: [
+              {
+                id: "og-1",
+                client_id: "r0_cid_1",
+                client_name: "Claude Desktop",
+                user_email: "dev@ring0.run",
+                org_id: "org-1",
+                scopes: ["sandboxes:read"],
+                resource: "https://api.ring0.run/mcp",
+                created_at_unix: 1700000000,
+              },
+            ],
+          });
+        }
+        if (url.pathname === "/api/v1/oauth/grants/og-1") {
+          return ok({ revoked: true, id: "og-1", client_name: "Claude Desktop" });
+        }
+        if (url.pathname === "/api/v1/integrations/github-app/status") {
+          return ok({ configured: true, installations: [] });
+        }
+        if (url.pathname === "/api/v1/integrations/github-app/installations/42/repos") {
+          return ok({ installation_id: 42, repositories: [] });
+        }
+        if (url.pathname === "/api/v1/integrations/github-app/installations/link") {
+          return ok({ id: "gha-1", name: "App Link", scope: "org", owner: "acme" });
+        }
+        return ok({});
+      },
+    });
+
+    const me = await client.getMe();
+    assert.equal(me.authenticated, true);
+    const checkout = await client.createBillingCheckout({ plan: "pro" });
+    assert.equal(checkout.url, "https://checkout.stripe.com/s_1");
+    const portal = await client.createBillingPortal({ return_url: "https://ring0.run/console" });
+    assert.equal(portal.url, "https://billing.stripe.com/p_1");
+    const promptResp = await client.promptSandbox("sbx-1", { prompt: "hello", agent: "echo" });
+    assert.equal(promptResp.status, 200);
+    const env = await client.createEnvironment({ name: "ci-env" });
+    assert.equal(env.name, "ci-env");
+    const grants = await client.listOAuthGrants();
+    assert.equal(grants.length, 1);
+    assert.equal(grants[0].client_name, "Claude Desktop");
+    const revoked = await client.revokeOAuthGrant("og-1");
+    assert.equal(revoked.revoked, true);
+    const ghStatus = await client.getGitHubAppStatus();
+    assert.equal(ghStatus.configured, true);
+    const ghRepos = await client.listGitHubAppInstallationRepos(42);
+    assert.equal(ghRepos.installation_id, 42);
+    const ghLinked = await client.linkGitHubAppInstallation({ installation_id: 42 });
+    assert.equal(ghLinked.integration.id, "gha-1");
+
+    assert.ok(seen.includes("GET /api/v1/oauth/grants"));
+    assert.ok(seen.includes("DELETE /api/v1/oauth/grants/og-1"));
+    assert.ok(seen.includes("POST /api/v1/sandboxes/sbx-1/prompt"));
+
+    // Automated monorepo parity gate against contracts/mcp/tools.json
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const pkgRoot =
+      path.basename(path.resolve(here, "..")) === ".test-dist"
+        ? path.resolve(here, "..", "..")
+        : path.resolve(here, "..");
+    const catalogPath = path.resolve(pkgRoot, "..", "..", "contracts", "mcp", "tools.json");
+    if (fs.existsSync(catalogPath)) {
+      const sdkSrc = fs.readFileSync(path.join(pkgRoot, "src", "index.ts"), "utf8");
+      const catalog = JSON.parse(fs.readFileSync(catalogPath, "utf8")) as {
+        tools: Array<{ name: string; http: { method: string; path: string } }>;
+      };
+      const normalize = (raw: string): string => {
+        const clean = raw
+          .replace(/\$\{[^}]+\}/g, "{}")
+          .replace(/\{[^}]+\}/g, "{}")
+          .split("?")[0];
+        if (clean.startsWith("/api/v1") || clean.startsWith("/.well-known")) return clean;
+        return `/api/v1${clean.startsWith("/") ? clean : `/${clean}`}`;
+      };
+      const sdkOps = new Set<string>();
+      for (const m of sdkSrc.matchAll(/this\._request\w*(?:<[\s\S]*?>)?\(\s*"([A-Z]+)"\s*,\s*[`"]([^`"]+)[`"]/g)) {
+        sdkOps.add(`${m[1]} ${normalize(m[2])}`);
+      }
+      const missing: string[] = [];
+      for (const tool of catalog.tools) {
+        const op = `${tool.http.method} ${normalize(tool.http.path)}`;
+        if (!sdkOps.has(op)) {
+          missing.push(`${tool.name} (${op})`);
+        }
+      }
+      assert.deepEqual(
+        missing,
+        [],
+        `TypeScript SDK is missing canonical API operations: ${missing.join(", ")}`,
+      );
+    }
   });
 });
