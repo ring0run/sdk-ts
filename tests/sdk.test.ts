@@ -2164,11 +2164,525 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
           missing.push(`${tool.name} (${op})`);
         }
       }
+      assert.equal(
+        catalog.tools.length,
+        139,
+        `expected 139 canonical MCP tools in contracts/mcp/tools.json, got ${catalog.tools.length}`,
+      );
       assert.deepEqual(
         missing,
         [],
         `TypeScript SDK is missing canonical API operations: ${missing.join(", ")}`,
       );
+    }
+  });
+
+  it("supports Wave 1 and Wave 2 debug artifacts, doom-loop guardrail, checkpoints/rewind, and VCR cassettes", async () => {
+    const calls: Array<{ method: string; url: string; body?: Record<string, unknown> }> = [];
+    const sampleSbx = {
+      id: "sbx-w12",
+      name: "agent-w12",
+      size: "default",
+      region: "us-east",
+      state: "running",
+      nested_kvm: false,
+      generation: 1,
+      node_id: "ny2-01",
+      ssh_command: "ring0 ssh sbx-w12",
+      preview_base_url: "https://on.ring0.run/s/sbx-w12",
+      idle_hibernate_secs: 0,
+      hard_ttl_secs: 86400,
+      last_state_change_unix: 1700000000,
+      created_at: "2026-12-08T00:00:00Z",
+      rewind_buffer_size: 4,
+      auto_checkpoint_on_exec: true,
+      doom_loop_status: {
+        enabled: true,
+        triggered: false,
+        estimated_spend_usd: 0.42,
+        total_input_tokens: 12000,
+        total_output_tokens: 3400,
+        consecutive_error_count: 0,
+        stalled_turns: 0,
+        turn_seq: 3,
+        action: "hibernate",
+      },
+    };
+    const sampleTrace = {
+      ts_unix: 1700000100,
+      proto: "https",
+      action: "allow",
+      domain: "api.anthropic.com",
+      method: "POST",
+      path: "/v1/messages",
+      status_code: 200,
+      duration_ms: 820,
+      rule_id: "anthropic-key",
+    };
+    const sampleArtifact = {
+      id: "dbg-01",
+      org_id: "org-1",
+      receipt_id: "rcpt-dbg-01",
+      sandbox_id: "sbx-w12",
+      node_id: "ny2-01",
+      includes_ram: true,
+      size_mib: 512,
+      vcpus: 2,
+      memory_mib: 4096,
+      disk_gib: 20,
+      nested_kvm: false,
+      failure_reason: "pytest failed",
+      exit_code: 1,
+      recent_egress_trace: [sampleTrace],
+      expires_at_unix: 1700172800,
+      expired: false,
+      console_url: "https://ring0.run/console/receipts?receipt=rcpt-dbg-01",
+      debug_cli: "ring0 debug rcpt-dbg-01",
+      created_at: "2026-12-08T00:00:00Z",
+    };
+    const sampleDebugReceipt = {
+      id: "rcpt-dbg-01",
+      org_id: "org-1",
+      sandbox_id: "sbx-w12",
+      trigger: "debug_freeze",
+      key_id: "r0-ed25519-test",
+      payload_sha256: "deadbeef",
+      issued_at: "2026-12-08T00:00:00Z",
+      envelope: { payloadType: "application/vnd.ring0.receipt+json", payload: "e30=", signatures: [] },
+      receipt: {
+        schema_version: "1.0",
+        receipt_id: "rcpt-dbg-01",
+        issuer: "https://ring0.run",
+        issued_at: "2026-12-08T00:00:00Z",
+        trigger: "debug_freeze",
+        org_id: "org-1",
+        sandbox_id: "sbx-w12",
+        node_id: "ny2-01",
+        size: "default",
+        generation: 1,
+        state_at_issue: "running",
+        started_at: "2026-12-08T00:00:00Z",
+        ended_at: "2026-12-08T00:01:00Z",
+        active_secs: 60,
+        compute_cost_usd: 0.01,
+        egress: {
+          outbound_mode: "allow",
+          raw_ip_egress_blocked: true,
+          allowed_domains: ["api.anthropic.com"],
+          observed_domains: [],
+          blocked_domains: [],
+          credential_rules_count: 1,
+          budget_rules_count: 0,
+          approval_rules_count: 0,
+          egress_bytes_total: 1024,
+        },
+        approvals: [],
+        debug_artifact: {
+          artifact_id: "dbg-01",
+          node_id: "ny2-01",
+          includes_ram: true,
+          size_mib: 512,
+          failure_reason: "pytest failed",
+          exit_code: 1,
+          expires_at_unix: 1700172800,
+          console_url: "https://ring0.run/console/receipts?receipt=rcpt-dbg-01",
+          debug_cli: "ring0 debug rcpt-dbg-01",
+          recent_egress_trace: [sampleTrace],
+        },
+      },
+    };
+    const sampleCheckpoint = {
+      id: "ckpt-01",
+      org_id: "org-1",
+      sandbox_id: "sbx-w12",
+      step_index: 1,
+      trigger: "manual",
+      label: "before-refactor",
+      includes_ram: true,
+      size_mib: 128,
+      zfs_snapshot_name: "tank/sbx-w12@ckpt-01",
+      created_at: "2026-12-08T00:00:00Z",
+      created_at_unix: 1700000050,
+    };
+    const sampleEntry = {
+      seq: 1,
+      match_key: "GET:api.example.com:/v1/items:",
+      method: "GET",
+      host: "api.example.com",
+      path: "/v1/items",
+      query: "",
+      request_body_sha256: "",
+      status_code: 200,
+      status_reason: "OK",
+      response_headers: [["content-type", "application/json"]] as Array<[string, string]>,
+      response_body_b64: "W10=",
+      recorded_at_unix: 1700000060,
+      latency_ms: 42,
+    };
+    const sampleCassetteSummary = {
+      id: "cas-01",
+      org_id: "org-1",
+      name: "eval-suite-v1",
+      description: "Deterministic eval fixture",
+      source_sandbox_id: "sbx-w12",
+      domains: ["api.example.com"],
+      entry_count: 1,
+      size_bytes: 256,
+      created_at: "2026-12-08T00:00:00Z",
+      updated_at: "2026-12-08T00:00:00Z",
+    };
+    const sampleCassetteDetail = {
+      ...sampleCassetteSummary,
+      entries: [sampleEntry],
+    };
+
+    const client = new Ring0Client({
+      apiUrl: "https://api.test",
+      apiKey: VALID_KEY,
+      fetch: async (input, init) => {
+        const u = new URL(String(input));
+        const method = init?.method ?? "GET";
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+        calls.push({ method, url: u.pathname + u.search, body });
+
+        const json = (data: unknown, status = 200) =>
+          new Response(JSON.stringify(data), {
+            status,
+            headers: { "Content-Type": "application/json" },
+          });
+
+        if (method === "POST" && u.pathname === "/api/v1/sandboxes") return json(sampleSbx, 201);
+        if (method === "POST" && u.pathname === "/api/v1/sandboxes/sbx-w12/fork") {
+          return json({ ...sampleSbx, id: "sbx-w12-fork", name: "fork-from-ckpt" }, 201);
+        }
+        if (method === "POST" && u.pathname === "/api/v1/sandboxes/sbx-w12/race") {
+          return json({
+            race: {
+              id: "race-w12",
+              org_id: "org-1",
+              source_sandbox_id: "sbx-w12",
+              status: "running",
+              budget_group_id: "bg-w12",
+              branch_ids: ["sbx-r1", "sbx-r2"],
+              created_at: "2026-12-08T00:00:00Z",
+              updated_at: "2026-12-08T00:00:00Z",
+            },
+            branches: [sampleSbx],
+            total_compute_cost_usd: 0,
+          }, 201);
+        }
+        if (method === "POST" && u.pathname === "/api/v1/sandboxes/sbx-w12/runs") {
+          return json({
+            run_id: "run-w12",
+            sandbox_id: "sbx-w12",
+            cmd: "pytest",
+            cwd: "/workspace",
+            state: "exited",
+            exit_code: 1,
+            started_at_unix: 1700000000,
+            finished_at_unix: 1700000005,
+            duration_ms: 5000,
+            total_bytes: 120,
+            retained_from_offset: 0,
+            truncated: false,
+            error: null,
+            output_retention_bytes: 16777216,
+            output_retention_secs: 86400,
+            freeze_on_failure: true,
+            freeze_ttl_hours: 72,
+            debug_receipt_id: "rcpt-dbg-01",
+            debug_artifact_id: "dbg-01",
+          }, 201);
+        }
+        if (method === "GET" && u.pathname === "/api/v1/sandboxes/sbx-w12/network-policy/observations") {
+          return json({
+            sandbox_id: "sbx-w12",
+            outbound: "allow",
+            auto_locked: false,
+            allow_domains: ["api.anthropic.com"],
+            observed_domains: [],
+            blocked_domains: [],
+            suggested_wildcards: [],
+            recent_egress_trace: [sampleTrace],
+            doom_loop_status: sampleSbx.doom_loop_status,
+            vcr_status: {
+              mode: "record",
+              cassette_id: "cas-01",
+              loaded_entries: 0,
+              recorded_entries: 1,
+              replay_hits: 0,
+              replay_misses: 0,
+            },
+          });
+        }
+        if (method === "POST" && u.pathname === "/api/v1/integrations/github-actions") {
+          return json({
+            id: "gha-w12",
+            name: "ci-freeze",
+            scope: "repo",
+            owner: "acme",
+            repo: "app",
+            default_size: "default",
+            required_labels: ["ring0"],
+            enable_nested_kvm: false,
+            auto_terminate_on_complete: true,
+            freeze_on_failure: true,
+            freeze_ttl_hours: 24,
+            enabled: true,
+            webhook_url: "https://api.ring0.run/webhooks/gha/gha-w12",
+            webhook_secret: "whsec_gha",
+          }, 201);
+        }
+        if (method === "PATCH" && u.pathname === "/api/v1/integrations/github-actions/gha-w12") {
+          return json({
+            id: "gha-w12",
+            name: "ci-freeze",
+            scope: "repo",
+            owner: "acme",
+            repo: "app",
+            default_size: "default",
+            required_labels: ["ring0"],
+            enable_nested_kvm: false,
+            auto_terminate_on_complete: true,
+            freeze_on_failure: false,
+            freeze_ttl_hours: 48,
+            enabled: true,
+          });
+        }
+        if (method === "POST" && u.pathname === "/api/v1/sandboxes/sbx-w12/freeze-debug") {
+          return json({ artifact: sampleArtifact, receipt: sampleDebugReceipt }, 201);
+        }
+        if (method === "POST" && u.pathname === "/api/v1/receipts/rcpt-dbg-01/debug-fork") {
+          return json({
+            sandbox: { ...sampleSbx, id: "sbx-debug-1", name: "debug-session" },
+            artifact_id: "dbg-01",
+            receipt_id: "rcpt-dbg-01",
+            fork_ms: 185,
+          }, 201);
+        }
+        if (method === "GET" && u.pathname === "/api/v1/debug-artifacts") {
+          return json({ debug_artifacts: [sampleArtifact] });
+        }
+        if (method === "DELETE" && u.pathname === "/api/v1/debug-artifacts/dbg-01") {
+          return new Response(null, { status: 204 });
+        }
+        if (method === "POST" && u.pathname === "/api/v1/sandboxes/sbx-w12/doom-loop/reset") {
+          return json({ sandbox_id: "sbx-w12", reset: true });
+        }
+        if (method === "POST" && u.pathname === "/api/v1/sandboxes/sbx-w12/checkpoints") {
+          return json({ checkpoint: sampleCheckpoint, capture_ms: 48, evicted_checkpoint_ids: [] }, 201);
+        }
+        if (method === "GET" && u.pathname === "/api/v1/sandboxes/sbx-w12/checkpoints") {
+          return json({
+            sandbox_id: "sbx-w12",
+            rewind_buffer_size: 4,
+            auto_checkpoint_on_exec: true,
+            checkpoints: [sampleCheckpoint],
+          });
+        }
+        if (method === "POST" && u.pathname === "/api/v1/sandboxes/sbx-w12/rewind") {
+          const isFork = typeof body?.fork_name === "string" && body.fork_name.length > 0;
+          return json({
+            mode: isFork ? "fork" : "in_place",
+            sandbox: isFork ? { ...sampleSbx, id: "sbx-branch-1", name: body?.fork_name } : sampleSbx,
+            rewound_to_checkpoint_id: "ckpt-01",
+            rewind_ms: 63,
+            pruned_newer_checkpoint_ids: isFork ? [] : ["ckpt-02"],
+          });
+        }
+        if (method === "DELETE" && u.pathname === "/api/v1/sandboxes/sbx-w12/checkpoints/ckpt-01") {
+          return new Response(null, { status: 204 });
+        }
+        if (method === "GET" && u.pathname === "/api/v1/cassettes") {
+          return json({ cassettes: [sampleCassetteSummary] });
+        }
+        if (method === "POST" && u.pathname === "/api/v1/cassettes") {
+          return json(sampleCassetteDetail, 201);
+        }
+        if (method === "GET" && u.pathname === "/api/v1/cassettes/cas-01") {
+          return json(sampleCassetteDetail);
+        }
+        if (method === "DELETE" && u.pathname === "/api/v1/cassettes/cas-01") {
+          return new Response(null, { status: 204 });
+        }
+        if (method === "POST" && u.pathname === "/api/v1/sandboxes/sbx-w12/vcr/flush") {
+          return json({
+            sandbox_id: "sbx-w12",
+            cassette_id: "cas-01",
+            flushed_entries: 1,
+            total_entries: 1,
+          });
+        }
+        return json({ error: "not_found" }, 404);
+      },
+    });
+
+    // Extended existing options
+    const created = await client.createSandbox({
+      name: "agent-w12",
+      rewind_buffer_size: 4,
+      auto_checkpoint_on_exec: true,
+      network_policy: {
+        outbound: "allow",
+        allow_domains: ["api.anthropic.com", "api.example.com"],
+        doom_loop_guard: {
+          enabled: true,
+          max_spend_usd: 5.0,
+          max_repeated_errors: 4,
+          action: "hibernate",
+          freeze_debug_artifact: true,
+        },
+        vcr: {
+          mode: "record",
+          cassette_id: "cas-01",
+          domains: ["api.example.com"],
+          on_miss: "fail",
+        },
+      },
+    });
+    assert.equal(created.rewind_buffer_size, 4);
+    assert.equal(created.auto_checkpoint_on_exec, true);
+    assert.equal(created.doom_loop_status?.turn_seq, 3);
+    assert.equal(calls.at(-1)?.body?.rewind_buffer_size, 4);
+    assert.equal(calls.at(-1)?.body?.auto_checkpoint_on_exec, true);
+
+    await client.forkSandbox("sbx-w12", { name: "fork-from-ckpt", from_checkpoint_id: "ckpt-01" });
+    assert.equal(calls.at(-1)?.body?.from_checkpoint_id, "ckpt-01");
+
+    await client.startRace("sbx-w12", { count: 2, from_checkpoint_id: "ckpt-01" });
+    assert.equal(calls.at(-1)?.body?.from_checkpoint_id, "ckpt-01");
+
+    const run = await client.startRun("sbx-w12", {
+      cmd: "pytest",
+      freeze_on_failure: true,
+      freeze_ttl_hours: 72,
+    });
+    assert.equal(run.freeze_on_failure, true);
+    assert.equal(run.debug_receipt_id, "rcpt-dbg-01");
+    assert.equal(run.debug_artifact_id, "dbg-01");
+    assert.equal(calls.at(-1)?.body?.freeze_on_failure, true);
+    assert.equal(calls.at(-1)?.body?.freeze_ttl_hours, 72);
+
+    const obs = await client.getNetworkPolicyObservations("sbx-w12");
+    assert.equal(obs.recent_egress_trace?.[0]?.domain, "api.anthropic.com");
+    assert.equal(obs.doom_loop_status?.enabled, true);
+    assert.equal(obs.vcr_status?.cassette_id, "cas-01");
+
+    const ghaCreated = await client.createGitHubActionsIntegration({
+      name: "ci-freeze",
+      scope: "repo",
+      owner: "acme",
+      repo: "app",
+      freeze_on_failure: true,
+      freeze_ttl_hours: 24,
+    });
+    assert.equal(ghaCreated.integration.freeze_on_failure, true);
+    assert.equal(calls.at(-1)?.body?.freeze_on_failure, true);
+    assert.equal(calls.at(-1)?.body?.freeze_ttl_hours, 24);
+
+    const ghaUpdated = await client.updateGitHubActionsIntegration("gha-w12", {
+      freeze_on_failure: false,
+      freeze_ttl_hours: 48,
+    });
+    assert.equal(ghaUpdated.integration.freeze_on_failure, false);
+    assert.equal(calls.at(-1)?.body?.freeze_on_failure, false);
+    assert.equal(calls.at(-1)?.body?.freeze_ttl_hours, 48);
+
+    // 1-4: Debug artifacts & debug-fork
+    const frozen = await client.freezeDebugArtifact("sbx-w12", {
+      include_ram: true,
+      reason: "pytest failed",
+      exit_code: 1,
+      ttl_hours: 48,
+    });
+    assert.equal(frozen.artifact.id, "dbg-01");
+    assert.equal(frozen.receipt.receipt.debug_artifact?.artifact_id, "dbg-01");
+
+    const debugFork = await client.debugForkReceipt("rcpt-dbg-01", {
+      name: "debug-session",
+      network_policy: { outbound: "deny" },
+    });
+    assert.equal(debugFork.sandbox.id, "sbx-debug-1");
+    assert.equal(debugFork.fork_ms, 185);
+
+    const artifacts = await client.listDebugArtifacts();
+    assert.equal(artifacts.length, 1);
+    assert.equal(artifacts[0]?.id, "dbg-01");
+
+    await client.deleteDebugArtifact("dbg-01");
+
+    // 5: Doom-loop reset
+    const dlReset = await client.resetDoomLoop("sbx-w12");
+    assert.equal(dlReset.reset, true);
+    assert.equal(dlReset.sandbox_id, "sbx-w12");
+
+    // 6-9: Checkpoints & rewind
+    const ckptCreated = await client.createCheckpoint("sbx-w12", {
+      label: "before-refactor",
+      include_ram: true,
+      trigger: "manual",
+    });
+    assert.equal(ckptCreated.checkpoint.id, "ckpt-01");
+    assert.equal(ckptCreated.capture_ms, 48);
+
+    const ckpts = await client.listCheckpoints("sbx-w12");
+    assert.equal(ckpts.rewind_buffer_size, 4);
+    assert.equal(ckpts.checkpoints.length, 1);
+
+    const rewoundInPlace = await client.rewindSandbox("sbx-w12", { steps: 1 });
+    assert.equal(rewoundInPlace.mode, "in_place");
+    assert.deepEqual(rewoundInPlace.pruned_newer_checkpoint_ids, ["ckpt-02"]);
+
+    const rewoundFork = await client.rewindSandbox("sbx-w12", {
+      checkpoint_id: "ckpt-01",
+      fork_name: "alt-branch",
+    });
+    assert.equal(rewoundFork.mode, "fork");
+    assert.equal(rewoundFork.sandbox.name, "alt-branch");
+
+    await client.deleteCheckpoint("sbx-w12", "ckpt-01");
+
+    // 10-14: VCR cassettes & flush
+    const casCreated = await client.createCassette({
+      name: "eval-suite-v1",
+      description: "Deterministic eval fixture",
+      domains: ["api.example.com"],
+      entries: [sampleEntry],
+    });
+    assert.equal(casCreated.id, "cas-01");
+    assert.equal(casCreated.entries.length, 1);
+
+    const cassettes = await client.listCassettes();
+    assert.equal(cassettes.length, 1);
+    assert.equal(cassettes[0]?.name, "eval-suite-v1");
+
+    const casDetail = await client.getCassette("cas-01");
+    assert.equal(casDetail.entries[0]?.status_code, 200);
+
+    const flushed = await client.flushVcr("sbx-w12");
+    assert.equal(flushed.cassette_id, "cas-01");
+    assert.equal(flushed.flushed_entries, 1);
+
+    await client.deleteCassette("cas-01");
+
+    const visited = calls.map((c) => `${c.method} ${c.url}`);
+    for (const expected of [
+      "POST /api/v1/sandboxes/sbx-w12/freeze-debug",
+      "POST /api/v1/receipts/rcpt-dbg-01/debug-fork",
+      "GET /api/v1/debug-artifacts",
+      "DELETE /api/v1/debug-artifacts/dbg-01",
+      "POST /api/v1/sandboxes/sbx-w12/doom-loop/reset",
+      "POST /api/v1/sandboxes/sbx-w12/checkpoints",
+      "GET /api/v1/sandboxes/sbx-w12/checkpoints",
+      "POST /api/v1/sandboxes/sbx-w12/rewind",
+      "DELETE /api/v1/sandboxes/sbx-w12/checkpoints/ckpt-01",
+      "GET /api/v1/cassettes",
+      "POST /api/v1/cassettes",
+      "GET /api/v1/cassettes/cas-01",
+      "DELETE /api/v1/cassettes/cas-01",
+      "POST /api/v1/sandboxes/sbx-w12/vcr/flush",
+    ]) {
+      assert.ok(visited.includes(expected), `expected call ${expected}`);
     }
   });
 });

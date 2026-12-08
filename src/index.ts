@@ -82,6 +82,69 @@ export interface PostgresProxyRule {
   approval_webhook_url?: string;
 }
 
+export interface DoomLoopGuard {
+  enabled?: boolean;
+  max_spend_usd?: number;
+  max_input_tokens?: number;
+  max_output_tokens?: number;
+  max_repeated_errors?: number;
+  max_stalled_turns?: number;
+  action?: "hibernate" | "approval_hold" | "block" | string;
+  webhook_url?: string;
+  freeze_debug_artifact?: boolean;
+  llm_domains?: string[];
+}
+
+export interface DoomLoopStatus {
+  enabled: boolean;
+  triggered: boolean;
+  triggered_reason?: string | null;
+  triggered_at_unix?: number | null;
+  estimated_spend_usd: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  consecutive_error_count: number;
+  stalled_turns: number;
+  turn_seq: number;
+  action: string;
+  handled_at_unix?: number | null;
+}
+
+export interface EgressVcrPolicy {
+  mode?: "off" | "record" | "replay" | string;
+  cassette_id?: string;
+  domains?: string[];
+  on_miss?: "fail" | "passthrough" | "record" | string;
+  ignore_headers?: string[];
+  max_entries?: number;
+  max_body_bytes?: number;
+}
+
+export interface VcrStatus {
+  mode: string;
+  cassette_id: string;
+  loaded_entries: number;
+  recorded_entries: number;
+  replay_hits: number;
+  replay_misses: number;
+}
+
+export interface VcrEntry {
+  seq: number;
+  match_key: string;
+  method: string;
+  host: string;
+  path: string;
+  query?: string;
+  request_body_sha256?: string;
+  status_code: number;
+  status_reason?: string;
+  response_headers?: Array<[string, string]>;
+  response_body_b64?: string;
+  recorded_at_unix?: number;
+  latency_ms?: number;
+}
+
 export interface NetworkPolicy {
   outbound?: OutboundMode;
   inbound?: InboundMode;
@@ -97,6 +160,8 @@ export interface NetworkPolicy {
   learn_until_unix?: number | null;
   auto_locked_unix?: number | null;
   observed_domains?: string[];
+  doom_loop_guard?: DoomLoopGuard | null;
+  vcr?: EgressVcrPolicy | null;
 }
 
 export interface ObservedDomainEntry {
@@ -127,6 +192,9 @@ export interface NetworkPolicyObservationResponse {
   observed_domains: ObservedDomainEntry[];
   blocked_domains: BlockedDomainEntry[];
   suggested_wildcards: string[];
+  recent_egress_trace?: ReceiptEgressTraceEntry[];
+  doom_loop_status?: DoomLoopStatus | null;
+  vcr_status?: VcrStatus | null;
 }
 
 export interface LockNetworkPolicyRequest {
@@ -240,6 +308,8 @@ export interface CreateSandboxRequest {
   network_policy?: NetworkPolicy;
   vlan?: string;
   volumes?: VolumeMountSpec[];
+  rewind_buffer_size?: number;
+  auto_checkpoint_on_exec?: boolean;
   /** Caller-generated idempotency key (sent via `Idempotency-Key` header; 24h retention). */
   idempotency_key?: string;
 }
@@ -279,6 +349,9 @@ export interface Sandbox {
   vlan_ip?: string | null;
   internal_dns?: string | null;
   attached_volumes?: SandboxAttachedVolume[];
+  rewind_buffer_size?: number;
+  auto_checkpoint_on_exec?: boolean;
+  doom_loop_status?: DoomLoopStatus | null;
   last_state_change_unix: number;
   created_at: string;
 }
@@ -352,6 +425,7 @@ export interface ForkRequest {
   name?: string;
   mode?: ForkMode;
   network_policy?: NetworkPolicy;
+  from_checkpoint_id?: string;
   /** Caller-generated idempotency key (sent via `Idempotency-Key` header; 24h retention). */
   idempotency_key?: string;
 }
@@ -382,6 +456,8 @@ export interface StartRunRequest {
   env?: Record<string, string>;
   timeout_secs?: number;
   max_output_bytes?: number;
+  freeze_on_failure?: boolean;
+  freeze_ttl_hours?: number;
   /** Caller-generated idempotency key (sent via `Idempotency-Key` header; 24h retention). */
   idempotency_key?: string;
 }
@@ -403,6 +479,10 @@ export interface RunStatus {
   output_retention_bytes: number;
   output_retention_secs: number;
   idempotency_retention_secs?: number;
+  freeze_on_failure?: boolean;
+  freeze_ttl_hours?: number;
+  debug_receipt_id?: string | null;
+  debug_artifact_id?: string | null;
 }
 
 export interface RunOutputChunk {
@@ -1017,6 +1097,31 @@ export interface ReceiptCallerClaims {
   workspace_diff_sha256?: string | null;
 }
 
+export interface ReceiptEgressTraceEntry {
+  ts_unix: number;
+  proto: string;
+  action: string;
+  domain: string;
+  method?: string;
+  path?: string;
+  status_code?: number;
+  duration_ms?: number;
+  rule_id?: string;
+}
+
+export interface ReceiptDebugArtifact {
+  artifact_id: string;
+  node_id: string;
+  includes_ram: boolean;
+  size_mib: number;
+  failure_reason?: string;
+  exit_code?: number | null;
+  expires_at_unix: number;
+  console_url: string;
+  debug_cli: string;
+  recent_egress_trace?: ReceiptEgressTraceEntry[];
+}
+
 export interface ExecutionReceiptPayload {
   schema_version: string;
   receipt_id: string;
@@ -1040,6 +1145,7 @@ export interface ExecutionReceiptPayload {
   workspace_diff_sha256?: string | null;
   caller_claims?: ReceiptCallerClaims | null;
   parent_receipt_id?: string | null;
+  debug_artifact?: ReceiptDebugArtifact | null;
 }
 
 export interface SignedExecutionReceipt {
@@ -1107,6 +1213,7 @@ export interface StartRaceRequest {
   max_compute_cost_usd?: number;
   budgets?: BudgetRule[];
   network_policy?: NetworkPolicy;
+  from_checkpoint_id?: string;
 }
 
 export interface RaceBranchDiff {
@@ -1337,6 +1444,8 @@ export interface GitHubActionsIntegration {
   runner_group_id?: number | null;
   runner_version?: string | null;
   auto_terminate_on_complete: boolean;
+  freeze_on_failure?: boolean;
+  freeze_ttl_hours?: number;
   enabled: boolean;
   webhook_url?: string;
   jobs_dispatched?: number;
@@ -1374,6 +1483,8 @@ export interface GitHubActionsJob {
   has_logs?: boolean;
   error?: string | null;
   error_message?: string | null;
+  debug_receipt_id?: string | null;
+  debug_artifact_id?: string | null;
   queued_at?: string | null;
   started_at?: string | null;
   completed_at?: string | null;
@@ -1420,6 +1531,8 @@ export interface CreateGitHubActionsIntegrationRequest {
   runner_group_id?: number;
   runner_version?: string;
   auto_terminate_on_complete?: boolean;
+  freeze_on_failure?: boolean;
+  freeze_ttl_hours?: number;
 }
 
 export interface CreateGitHubActionsIntegrationResponse {
@@ -1450,6 +1563,8 @@ export interface UpdateGitHubActionsIntegrationRequest {
   runner_group_id?: number | null;
   runner_version?: string | null;
   auto_terminate_on_complete?: boolean;
+  freeze_on_failure?: boolean;
+  freeze_ttl_hours?: number;
 }
 
 export interface UpdateGitHubActionsIntegrationResponse {
@@ -1583,6 +1698,136 @@ export interface BillingPortalRequest {
 
 export interface BillingPortalResponse {
   url: string;
+}
+
+export interface DebugArtifact {
+  id: string;
+  org_id: string;
+  receipt_id?: string | null;
+  sandbox_id: string;
+  node_id: string;
+  includes_ram: boolean;
+  size_mib: number;
+  vcpus: number;
+  memory_mib: number;
+  disk_gib: number;
+  nested_kvm: boolean;
+  failure_reason: string;
+  exit_code?: number | null;
+  recent_egress_trace: ReceiptEgressTraceEntry[];
+  expires_at_unix: number;
+  expired: boolean;
+  console_url: string;
+  debug_cli: string;
+  created_at: string;
+}
+
+export interface FreezeDebugOptions {
+  include_ram?: boolean;
+  reason?: string;
+  exit_code?: number;
+  ttl_hours?: number;
+}
+
+export interface FreezeDebugResponse {
+  artifact: DebugArtifact;
+  receipt: SignedExecutionReceipt;
+}
+
+export interface DebugForkOptions {
+  name?: string;
+  network_policy?: NetworkPolicy;
+}
+
+export interface DebugForkResponse {
+  sandbox: Sandbox;
+  artifact_id: string;
+  receipt_id?: string | null;
+  fork_ms: number;
+}
+
+export interface ResetDoomLoopResponse {
+  sandbox_id: string;
+  reset: boolean;
+}
+
+export interface SandboxCheckpoint {
+  id: string;
+  org_id: string;
+  sandbox_id: string;
+  step_index: number;
+  trigger: string;
+  label: string;
+  includes_ram: boolean;
+  size_mib: number;
+  zfs_snapshot_name: string;
+  created_at: string;
+  created_at_unix: number;
+}
+
+export interface CreateCheckpointOptions {
+  label?: string;
+  include_ram?: boolean;
+  trigger?: string;
+}
+
+export interface CreateCheckpointResponse {
+  checkpoint: SandboxCheckpoint;
+  capture_ms: number;
+  evicted_checkpoint_ids: string[];
+}
+
+export interface ListCheckpointsResponse {
+  sandbox_id: string;
+  rewind_buffer_size: number;
+  auto_checkpoint_on_exec: boolean;
+  checkpoints: SandboxCheckpoint[];
+}
+
+export interface RewindSandboxOptions {
+  checkpoint_id?: string;
+  steps?: number;
+  fork_name?: string;
+  network_policy?: NetworkPolicy;
+}
+
+export interface RewindSandboxResponse {
+  mode: "in_place" | "fork" | string;
+  sandbox: Sandbox;
+  rewound_to_checkpoint_id: string;
+  rewind_ms: number;
+  pruned_newer_checkpoint_ids: string[];
+}
+
+export interface EgressCassetteSummary {
+  id: string;
+  org_id: string;
+  name: string;
+  description: string;
+  source_sandbox_id?: string | null;
+  domains: string[];
+  entry_count: number;
+  size_bytes: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EgressCassetteDetail extends EgressCassetteSummary {
+  entries: VcrEntry[];
+}
+
+export interface CreateCassetteOptions {
+  name: string;
+  description?: string;
+  domains?: string[];
+  entries?: VcrEntry[];
+}
+
+export interface FlushVcrResponse {
+  sandbox_id: string;
+  cassette_id: string;
+  flushed_entries: number;
+  total_entries: number;
 }
 
 export interface RawRequestOptions {
@@ -1974,6 +2219,8 @@ export class Ring0Client {
       network_policy: req.network_policy,
       vlan: req.vlan,
       volumes: req.volumes,
+      rewind_buffer_size: req.rewind_buffer_size,
+      auto_checkpoint_on_exec: req.auto_checkpoint_on_exec,
     });
     const headers = req.idempotency_key ? { "Idempotency-Key": req.idempotency_key } : undefined;
     return this._request<Sandbox>("POST", "/sandboxes", {
@@ -2070,6 +2317,7 @@ export class Ring0Client {
       name: opts.name,
       mode: opts.mode,
       network_policy: opts.network_policy,
+      from_checkpoint_id: opts.from_checkpoint_id,
     });
     const hasBody = Object.keys(payload).length > 0;
     const headers = opts.idempotency_key ? { "Idempotency-Key": opts.idempotency_key } : undefined;
@@ -2204,6 +2452,8 @@ export class Ring0Client {
       env: req.env,
       timeout_secs: req.timeout_secs,
       max_output_bytes: req.max_output_bytes,
+      freeze_on_failure: req.freeze_on_failure,
+      freeze_ttl_hours: req.freeze_ttl_hours,
     });
     const headers = req.idempotency_key ? { "Idempotency-Key": req.idempotency_key } : undefined;
     return this._request<RunStatus>("POST", `/sandboxes/${encodeURIComponent(id)}/runs`, {
@@ -3131,6 +3381,7 @@ export class Ring0Client {
       max_compute_cost_usd: req.max_compute_cost_usd,
       budgets: req.budgets,
       network_policy: req.network_policy,
+      from_checkpoint_id: req.from_checkpoint_id,
     });
     return this._request<RaceView>("POST", `/sandboxes/${encodeURIComponent(sandboxId)}/race`, {
       body: payload,
@@ -3379,6 +3630,8 @@ export class Ring0Client {
       runner_group_id: req.runner_group_id,
       runner_version: req.runner_version,
       auto_terminate_on_complete: req.auto_terminate_on_complete,
+      freeze_on_failure: req.freeze_on_failure,
+      freeze_ttl_hours: req.freeze_ttl_hours,
     });
     const data = await this._request<Record<string, unknown>>(
       "POST",
@@ -3428,6 +3681,8 @@ export class Ring0Client {
       runner_group_id: req.runner_group_id,
       runner_version: req.runner_version,
       auto_terminate_on_complete: req.auto_terminate_on_complete,
+      freeze_on_failure: req.freeze_on_failure,
+      freeze_ttl_hours: req.freeze_ttl_hours,
     });
     const data = await this._request<Record<string, unknown>>(
       "PATCH",
@@ -3658,6 +3913,208 @@ export class Ring0Client {
       webhook_url: typeof data.webhook_url === "string" ? data.webhook_url : undefined,
       webhook_secret: typeof data.webhook_secret === "string" ? data.webhook_secret : undefined,
     };
+  }
+
+  // -------------------------------------------------------------------------
+  // Live Crash Debug Artifacts, Doom-Loop Guardrail, Checkpoints & VCR
+  // -------------------------------------------------------------------------
+
+  /** POST /api/v1/sandboxes/{id}/freeze-debug */
+  async freezeDebugArtifact(
+    sandboxId: string,
+    opts: FreezeDebugOptions = {},
+    signal?: AbortSignal,
+  ): Promise<FreezeDebugResponse> {
+    const payload = stripUndefined({
+      include_ram: opts.include_ram,
+      reason: opts.reason,
+      exit_code: opts.exit_code,
+      ttl_hours: opts.ttl_hours,
+    });
+    const hasBody = Object.keys(payload).length > 0;
+    return this._request<FreezeDebugResponse>(
+      "POST",
+      `/sandboxes/${encodeURIComponent(sandboxId)}/freeze-debug`,
+      {
+        body: hasBody ? payload : undefined,
+        signal,
+        timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 120_000) : this.timeoutMs,
+      },
+    );
+  }
+
+  /** POST /api/v1/receipts/{receipt_id}/debug-fork */
+  async debugForkReceipt(
+    receiptId: string,
+    opts: DebugForkOptions = {},
+    signal?: AbortSignal,
+  ): Promise<DebugForkResponse> {
+    const payload = stripUndefined({
+      name: opts.name,
+      network_policy: opts.network_policy,
+    });
+    const hasBody = Object.keys(payload).length > 0;
+    return this._request<DebugForkResponse>(
+      "POST",
+      `/receipts/${encodeURIComponent(receiptId)}/debug-fork`,
+      {
+        body: hasBody ? payload : undefined,
+        signal,
+        timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 120_000) : this.timeoutMs,
+      },
+    );
+  }
+
+  /** GET /api/v1/debug-artifacts */
+  async listDebugArtifacts(signal?: AbortSignal): Promise<DebugArtifact[]> {
+    const data = await this._request<DebugArtifact[] | { debug_artifacts?: DebugArtifact[] }>(
+      "GET",
+      "/debug-artifacts",
+      { signal, retry: true },
+    );
+    return Array.isArray(data) ? data : (data?.debug_artifacts ?? []);
+  }
+
+  /** DELETE /api/v1/debug-artifacts/{artifact_id} (204 No Content) */
+  async deleteDebugArtifact(artifactId: string, signal?: AbortSignal): Promise<void> {
+    await this._request<void>("DELETE", `/debug-artifacts/${encodeURIComponent(artifactId)}`, {
+      responseType: "empty",
+      signal,
+      retry: true,
+    });
+  }
+
+  /** POST /api/v1/sandboxes/{id}/doom-loop/reset */
+  async resetDoomLoop(sandboxId: string, signal?: AbortSignal): Promise<ResetDoomLoopResponse> {
+    return this._request<ResetDoomLoopResponse>(
+      "POST",
+      `/sandboxes/${encodeURIComponent(sandboxId)}/doom-loop/reset`,
+      { signal },
+    );
+  }
+
+  /** POST /api/v1/sandboxes/{id}/checkpoints */
+  async createCheckpoint(
+    sandboxId: string,
+    opts: CreateCheckpointOptions = {},
+    signal?: AbortSignal,
+  ): Promise<CreateCheckpointResponse> {
+    const payload = stripUndefined({
+      label: opts.label,
+      include_ram: opts.include_ram,
+      trigger: opts.trigger,
+    });
+    const hasBody = Object.keys(payload).length > 0;
+    return this._request<CreateCheckpointResponse>(
+      "POST",
+      `/sandboxes/${encodeURIComponent(sandboxId)}/checkpoints`,
+      {
+        body: hasBody ? payload : undefined,
+        signal,
+        timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 120_000) : this.timeoutMs,
+      },
+    );
+  }
+
+  /** GET /api/v1/sandboxes/{id}/checkpoints */
+  async listCheckpoints(
+    sandboxId: string,
+    signal?: AbortSignal,
+  ): Promise<ListCheckpointsResponse> {
+    return this._request<ListCheckpointsResponse>(
+      "GET",
+      `/sandboxes/${encodeURIComponent(sandboxId)}/checkpoints`,
+      { signal, retry: true },
+    );
+  }
+
+  /** POST /api/v1/sandboxes/{id}/rewind */
+  async rewindSandbox(
+    sandboxId: string,
+    opts: RewindSandboxOptions = {},
+    signal?: AbortSignal,
+  ): Promise<RewindSandboxResponse> {
+    const payload = stripUndefined({
+      checkpoint_id: opts.checkpoint_id,
+      steps: opts.steps,
+      fork_name: opts.fork_name,
+      network_policy: opts.network_policy,
+    });
+    const hasBody = Object.keys(payload).length > 0;
+    return this._request<RewindSandboxResponse>(
+      "POST",
+      `/sandboxes/${encodeURIComponent(sandboxId)}/rewind`,
+      {
+        body: hasBody ? payload : undefined,
+        signal,
+        timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 120_000) : this.timeoutMs,
+      },
+    );
+  }
+
+  /** DELETE /api/v1/sandboxes/{id}/checkpoints/{checkpoint_id} (204 No Content) */
+  async deleteCheckpoint(
+    sandboxId: string,
+    checkpointId: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    await this._request<void>(
+      "DELETE",
+      `/sandboxes/${encodeURIComponent(sandboxId)}/checkpoints/${encodeURIComponent(checkpointId)}`,
+      { responseType: "empty", signal, retry: true },
+    );
+  }
+
+  /** GET /api/v1/cassettes */
+  async listCassettes(signal?: AbortSignal): Promise<EgressCassetteSummary[]> {
+    const data = await this._request<
+      EgressCassetteSummary[] | { cassettes?: EgressCassetteSummary[] }
+    >("GET", "/cassettes", { signal, retry: true });
+    return Array.isArray(data) ? data : (data?.cassettes ?? []);
+  }
+
+  /** POST /api/v1/cassettes */
+  async createCassette(
+    opts: CreateCassetteOptions,
+    signal?: AbortSignal,
+  ): Promise<EgressCassetteDetail> {
+    const payload = stripUndefined({
+      name: opts.name,
+      description: opts.description,
+      domains: opts.domains,
+      entries: opts.entries,
+    });
+    return this._request<EgressCassetteDetail>("POST", "/cassettes", {
+      body: payload,
+      signal,
+    });
+  }
+
+  /** GET /api/v1/cassettes/{cassette_id} */
+  async getCassette(cassetteId: string, signal?: AbortSignal): Promise<EgressCassetteDetail> {
+    return this._request<EgressCassetteDetail>(
+      "GET",
+      `/cassettes/${encodeURIComponent(cassetteId)}`,
+      { signal, retry: true },
+    );
+  }
+
+  /** DELETE /api/v1/cassettes/{cassette_id} (204 No Content) */
+  async deleteCassette(cassetteId: string, signal?: AbortSignal): Promise<void> {
+    await this._request<void>("DELETE", `/cassettes/${encodeURIComponent(cassetteId)}`, {
+      responseType: "empty",
+      signal,
+      retry: true,
+    });
+  }
+
+  /** POST /api/v1/sandboxes/{id}/vcr/flush */
+  async flushVcr(sandboxId: string, signal?: AbortSignal): Promise<FlushVcrResponse> {
+    return this._request<FlushVcrResponse>(
+      "POST",
+      `/sandboxes/${encodeURIComponent(sandboxId)}/vcr/flush`,
+      { signal },
+    );
   }
 }
 
