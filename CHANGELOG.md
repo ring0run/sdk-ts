@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.0 (2026-12-08)
+
+
+### Features
+
+* **cli,api,web:** add CLI self-update, browser auth login, and default idle auto-hibernate off (7853196)
+* **mcp,oauth,parity:** host OAuth 2.1 + Bearer MCP server at /mcp and enforce 100% 125-tool parity across API, OpenAPI, SDKs, local MCP, and docs (0eb4850)
+* **sdk-ts,sdk-python:** codify API/SDK/UI parity rule and bring SDKs to full API parity (1883382)
+* ship OpenAPI hosting, 17-tool MCP parity, idempotency keys, durable runs, ring0 run/review, and fork-review quickstart (7556622)
+
 ## 0.4.0 (2026-12-06)
 
 
