@@ -95,19 +95,54 @@ export interface DoomLoopGuard {
   llm_domains?: string[];
 }
 
+export interface LlmModelUsage {
+  model: string;
+  turns: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  estimated_spend_usd: number;
+}
+
 export interface DoomLoopStatus {
   enabled: boolean;
   triggered: boolean;
   triggered_reason?: string | null;
   triggered_at_unix?: number | null;
   estimated_spend_usd: number;
+  group_estimated_spend_usd?: number;
   total_input_tokens: number;
   total_output_tokens: number;
+  total_cache_read_tokens?: number;
   consecutive_error_count: number;
   stalled_turns: number;
   turn_seq: number;
   action: string;
   handled_at_unix?: number | null;
+  by_model?: LlmModelUsage[];
+}
+
+export interface EgressDlpPolicy {
+  enabled?: boolean;
+  action?: "approval_hold" | "block" | string;
+  approval_timeout_secs?: number;
+  approval_hibernate_after_secs?: number;
+  detect_pii?: boolean;
+  canaries?: string[];
+  exempt_domains?: string[];
+  content_shingles?: number[];
+  source_volume_ids?: string[];
+}
+
+export interface DlpStatus {
+  enabled: boolean;
+  indexed_shingles: number;
+  canary_count: number;
+  tier1_blocks: number;
+  tier2_blocks: number;
+  approval_holds: number;
+  last_blocked_reason?: string | null;
+  last_blocked_unix?: number | null;
 }
 
 export interface EgressVcrPolicy {
@@ -162,6 +197,7 @@ export interface NetworkPolicy {
   observed_domains?: string[];
   doom_loop_guard?: DoomLoopGuard | null;
   vcr?: EgressVcrPolicy | null;
+  dlp?: EgressDlpPolicy | null;
 }
 
 export interface ObservedDomainEntry {
@@ -195,6 +231,7 @@ export interface NetworkPolicyObservationResponse {
   recent_egress_trace?: ReceiptEgressTraceEntry[];
   doom_loop_status?: DoomLoopStatus | null;
   vcr_status?: VcrStatus | null;
+  dlp_status?: DlpStatus | null;
 }
 
 export interface LockNetworkPolicyRequest {
@@ -296,6 +333,7 @@ export interface CreateSandboxRequest {
   region?: string;
   nested_kvm?: boolean;
   from_snapshot?: string;
+  template?: string;
   environment?: string;
   third_party?: boolean;
   idle_hibernate_secs?: number;
@@ -306,6 +344,7 @@ export interface CreateSandboxRequest {
   setup_script?: string;
   ssh_authorized_keys?: string[];
   network_policy?: NetworkPolicy;
+  max_llm_spend_usd?: number;
   vlan?: string;
   volumes?: VolumeMountSpec[];
   rewind_buffer_size?: number;
@@ -783,6 +822,8 @@ export interface PlanView {
   max_debug_artifact_ttl_hours: number;
   max_vcr_cassettes: number;
   max_vcr_storage_mib: number;
+  max_custom_templates: number;
+  max_custom_warm_pool_vms: number;
   max_sleeping_storage_mib: number;
   audit_retention_days: number;
   idle_cleanup_days?: number | null;
@@ -1034,13 +1075,67 @@ export interface VlanMemberView {
   internal_dns: string;
 }
 
+export interface VlanTailscaleConfigView {
+  enabled: boolean;
+  hostname: string;
+  auth_key_preview: string;
+  advertise_vlan_routes: boolean;
+  accept_tailnet_routes: boolean;
+  allowed_tailnet_cidrs: string[];
+  node_id?: string | null;
+  updated_at: string;
+}
+
+export interface VlanTailscaleStatus {
+  vlan_id: string;
+  state: string;
+  tailscale_ip?: string | null;
+  hostname?: string | null;
+  advertise_vlan_routes: boolean;
+  accept_tailnet_routes: boolean;
+  allowed_tailnet_cidrs: string[];
+  advertised_routes: string[];
+  peer_count: number;
+  last_error?: string | null;
+  tailscaled_available: boolean;
+}
+
+export interface ConfigureVlanTailscaleRequest {
+  auth_key?: string;
+  hostname?: string;
+  advertise_vlan_routes?: boolean;
+  accept_tailnet_routes?: boolean;
+  allowed_tailnet_cidrs?: string[];
+}
+
+export interface VlanTailscaleResponse {
+  vlan_id: string;
+  vlan_slug: string;
+  vlan_cidr: string;
+  vni: number;
+  configured: boolean;
+  config?: VlanTailscaleConfigView | null;
+  status?: VlanTailscaleStatus | null;
+  failed_sync_sandbox_ids?: string[];
+}
+
+export interface DisconnectVlanTailscaleResponse {
+  disconnected: boolean;
+  vlan_id: string;
+  vlan_slug: string;
+  status?: VlanTailscaleStatus | null;
+  failed_sync_sandbox_ids?: string[];
+}
+
 export interface VlanView {
   id: string;
   org_id: string;
   slug: string;
   name: string;
   cidr: string;
+  vni?: number;
   is_default: boolean;
+  tailscale?: VlanTailscaleConfigView | null;
   member_count: number;
   running_count: number;
   members: VlanMemberView[];
@@ -1157,6 +1252,10 @@ export interface ExecutionReceiptPayload {
   parent_receipt_id?: string | null;
   debug_artifact?: ReceiptDebugArtifact | null;
   debug_artifact_refused_reason?: string | null;
+  llm_spend_usd?: number | null;
+  llm_input_tokens?: number | null;
+  llm_output_tokens?: number | null;
+  llm_cache_read_tokens?: number | null;
 }
 
 export interface SignedExecutionReceipt {
@@ -1203,6 +1302,7 @@ export interface RaceRecord {
   status: "running" | "promoted" | "cancelled" | "budget_exceeded" | string;
   budget_group_id: string;
   max_compute_cost_usd?: number | null;
+  max_llm_spend_usd?: number | null;
   branch_ids: string[];
   winner_sandbox_id?: string | null;
   winner_receipt_id?: string | null;
@@ -1222,6 +1322,7 @@ export interface StartRaceRequest {
   mode?: ForkMode;
   labels?: string[];
   max_compute_cost_usd?: number;
+  max_llm_spend_usd?: number;
   budgets?: BudgetRule[];
   network_policy?: NetworkPolicy;
   from_checkpoint_id?: string;
@@ -1259,15 +1360,25 @@ export interface PromoteRaceResponse {
   failed_reap_sandbox_ids?: string[];
 }
 
+export interface CancelRaceOptions {
+  keep_branches?: boolean;
+  purge?: boolean;
+}
+
 export interface CancelRaceResponse {
-  race: RaceRecord;
-  reaped_sandbox_ids: string[];
+  race?: RaceRecord | null;
+  race_id?: string;
+  deleted?: boolean;
+  purged?: boolean;
+  previous_status?: string;
+  reaped_sandbox_ids?: string[];
   failed_reap_sandbox_ids?: string[];
 }
 
 export interface StackMemberRecord {
   service_name: string;
   sandbox_id: string;
+  node_id?: string;
 }
 
 export interface StackRecord {
@@ -1286,11 +1397,14 @@ export interface StackMemberView {
   service_name: string;
   internal_hostname: string;
   sandbox_id: string;
+  node_id?: string;
   sandbox?: Sandbox | null;
 }
 
 export interface StackView {
   stack: StackRecord;
+  node_ids?: string[];
+  multi_host?: boolean;
   vlan?: VlanView | null;
   members: StackMemberView[];
   hibernated_sandbox_ids?: string[];
@@ -1305,6 +1419,7 @@ export interface CreateStackServiceSpec {
   from_snapshot?: string;
   env?: Record<string, string>;
   network_policy?: NetworkPolicy;
+  volumes?: VolumeMountSpec[];
 }
 
 export interface CreateStackRequest {
@@ -1339,6 +1454,12 @@ export interface VolumeView {
   size_gib: number;
   latest_revision: string;
   revisions: VolumeRevisionView[];
+  tainted?: boolean;
+  dlp_action?: "approval_hold" | "block" | string;
+  dlp_detect_pii?: boolean;
+  dlp_exempt_domains?: string[];
+  dlp_canary_count?: number;
+  dlp_shingle_count?: number;
   attached_sandbox_ids?: string[];
   created_at: string;
   updated_at: string;
@@ -1348,6 +1469,248 @@ export interface CreateVolumeRequest {
   name: string;
   size_gib?: number;
   region?: string;
+  tainted?: boolean;
+  dlp_action?: "approval_hold" | "block" | string;
+  dlp_detect_pii?: boolean;
+  dlp_exempt_domains?: string[];
+  dlp_canaries?: string[];
+}
+
+export interface UpdateVolumeRequest {
+  tainted?: boolean;
+  dlp_action?: "approval_hold" | "block" | string;
+  dlp_detect_pii?: boolean;
+  dlp_exempt_domains?: string[];
+  dlp_canaries?: string[];
+  reindex?: boolean;
+}
+
+export type TemplateBuildStatus = "pending" | "building" | "ready" | "failed" | string;
+export type WarmPoolTier = "micro" | "small" | "default";
+
+export interface TemplateVersionRecord {
+  version: number;
+  snapshot_id: string;
+  r2_sandbox_id?: string | null;
+  r2_snapshot_name?: string | null;
+  delta_mib: number;
+  created_at: string;
+}
+
+export interface TemplateRecord {
+  id: string;
+  org_id: string;
+  slug: string;
+  name: string;
+  description: string;
+  base_image: string;
+  dockerfile: string;
+  setup_script: string;
+  env_vars: Record<string, string>;
+  latest_version: number;
+  latest_snapshot_id?: string | null;
+  r2_sandbox_id?: string | null;
+  r2_snapshot_name?: string | null;
+  build_status: TemplateBuildStatus;
+  build_log: string;
+  build_error?: string | null;
+  warm_pool_size: number;
+  warm_pool_tier: WarmPoolTier | string;
+  versions: TemplateVersionRecord[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OfficialTemplateView {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  base_image: string;
+  official: boolean;
+  is_default: boolean;
+  default_size: SandboxSize;
+  tags: string[];
+}
+
+export interface ListTemplatesResponse {
+  templates: TemplateRecord[];
+  official_templates: OfficialTemplateView[];
+}
+
+export interface GetTemplateResponse {
+  template: TemplateRecord | OfficialTemplateView;
+  official: boolean;
+}
+
+export interface CreateTemplateRequest {
+  name: string;
+  slug?: string;
+  description?: string;
+  base_image?: string;
+  dockerfile?: string;
+  setup_script?: string;
+  env_vars?: Record<string, string>;
+  warm_pool_size?: number;
+  warm_pool_tier?: WarmPoolTier | string;
+  build?: boolean;
+  build_async?: boolean;
+}
+
+export interface UpdateTemplateRequest {
+  description?: string;
+  dockerfile?: string;
+  setup_script?: string;
+  env_vars?: Record<string, string>;
+  warm_pool_size?: number;
+  warm_pool_tier?: WarmPoolTier | string;
+}
+
+export interface BuildTemplateRequest {
+  build_async?: boolean;
+}
+
+export interface DeleteTemplateResponse {
+  deleted: boolean;
+  template_id: string;
+  slug: string;
+}
+
+export interface SlackApprovalIntegrationView {
+  configured: boolean;
+  enabled: boolean;
+  channel_id: string;
+  workspace_name: string;
+  bot_token_preview: string;
+  signing_secret_preview: string;
+  last_notified_at?: string | null;
+  last_error?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface SlackApprovalsResponse {
+  integration: SlackApprovalIntegrationView;
+  interact_url: string;
+}
+
+export interface ConfigureSlackApprovalsRequest {
+  enabled?: boolean;
+  channel_id?: string;
+  workspace_name?: string;
+  bot_token?: string;
+  signing_secret?: string;
+}
+
+export interface DeleteSlackApprovalsResponse {
+  deleted: boolean;
+}
+
+export interface TestSlackApprovalsResponse {
+  ok: boolean;
+  channel_id: string;
+}
+
+export interface EvalTaskInput {
+  id?: string;
+  name?: string;
+  command: string;
+  grade_command?: string;
+  env?: Record<string, string>;
+  timeout_secs?: number;
+}
+
+export interface CreateEvalRequest {
+  name: string;
+  tasks: EvalTaskInput[];
+  max_concurrency?: number;
+  timeout_secs?: number;
+  template?: string;
+  from_snapshot?: string;
+  size?: SandboxSize;
+  region?: string;
+  volumes?: VolumeMountSpec[];
+  cassette_id?: string;
+  vcr_on_miss?: "fail" | "passthrough" | "record" | string;
+  network_policy?: NetworkPolicy;
+  max_llm_spend_usd?: number;
+  freeze_on_failure?: boolean;
+}
+
+export interface EvalConfigRecord {
+  size: SandboxSize;
+  region: string;
+  template?: string | null;
+  from_snapshot?: string | null;
+  volumes?: VolumeMountSpec[];
+  cassette_id?: string | null;
+  vcr_on_miss?: string | null;
+  network_policy?: NetworkPolicy | null;
+  max_llm_spend_usd?: number | null;
+  max_concurrency: number;
+  timeout_secs: number;
+  freeze_on_failure: boolean;
+}
+
+export type EvalTaskStatus =
+  | "queued"
+  | "running"
+  | "passed"
+  | "failed"
+  | "timed_out"
+  | "error"
+  | "cancelled"
+  | string;
+
+export interface EvalTaskResultRecord {
+  id: string;
+  name?: string | null;
+  command: string;
+  grade_command?: string | null;
+  status: EvalTaskStatus;
+  sandbox_id?: string | null;
+  exit_code?: number | null;
+  grade_exit_code?: number | null;
+  duration_ms: number;
+  stdout_tail: string;
+  stderr_tail: string;
+  compute_cost_usd: number;
+  llm_spend_usd: number;
+  receipt_id?: string | null;
+  debug_artifact_id?: string | null;
+  error?: string | null;
+  started_at?: string | null;
+  finished_at?: string | null;
+}
+
+export interface EvalSummaryRecord {
+  total_tasks: number;
+  completed_tasks: number;
+  passed_tasks: number;
+  failed_tasks: number;
+  cancelled_tasks: number;
+  pass_rate: number;
+  total_compute_cost_usd: number;
+  total_llm_spend_usd: number;
+  total_duration_ms: number;
+}
+
+export interface EvalRunRecord {
+  id: string;
+  org_id: string;
+  name: string;
+  status: "running" | "completed" | "cancelled" | string;
+  config: EvalConfigRecord;
+  tasks: EvalTaskResultRecord[];
+  summary: EvalSummaryRecord;
+  created_at: string;
+  updated_at: string;
+  finished_at?: string | null;
+}
+
+export interface DeleteEvalResponse {
+  deleted: boolean;
+  eval_id: string;
 }
 
 export interface SnapshotVolumeRequest {
@@ -1904,7 +2267,8 @@ export class Ring0Error extends Error {
 }
 
 function normalizeApiBase(url?: string): string {
-  let clean = String(url || DEFAULT_API_URL).trim().replace(/\/+$/, "");
+  const trimmed = typeof url === "string" ? url.trim() : "";
+  let clean = (trimmed || DEFAULT_API_URL).replace(/\/+$/, "");
   if (clean.endsWith("/api/v1")) {
     clean = clean.slice(0, -"/api/v1".length);
   }
@@ -1912,7 +2276,57 @@ function normalizeApiBase(url?: string): string {
 }
 
 function normalizeEdgeBase(url?: string): string {
-  return String(url || DEFAULT_EDGE_URL).trim().replace(/\/+$/, "");
+  const trimmed = typeof url === "string" ? url.trim() : "";
+  return (trimmed || DEFAULT_EDGE_URL).replace(/\/+$/, "");
+}
+
+const ENCODED_TRAVERSAL_RE = /%(?:2e|2f|5c|00)/i;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+/**
+ * Validate a single URL path segment (ID or slug) before percent-encoding it into an API path.
+ * Rejects empty strings, `.`, `..`, path separators, query/fragment delimiters, control
+ * characters (including NUL), and pre-encoded traversal sequences (`%2e`, `%2f`, `%5c`, `%00`).
+ */
+export function validatePathSegment(name: string, value: unknown): string {
+  if (value === undefined || value === null) {
+    throw new Ring0Error(`${name} is required`, { code: "invalid_argument" });
+  }
+  if (typeof value !== "string" && typeof value !== "number") {
+    throw new Ring0Error(`Invalid ${name}: expected string`, { code: "invalid_argument" });
+  }
+  if (typeof value === "number" && !Number.isFinite(value)) {
+    throw new Ring0Error(`Invalid ${name}: must be a finite number`, { code: "invalid_argument" });
+  }
+  const str = typeof value === "number" ? String(value) : value;
+  const trimmed = str.trim();
+  if (trimmed.length === 0) {
+    throw new Ring0Error(`Invalid ${name}: must not be empty`, { code: "invalid_argument" });
+  }
+  if (str === "." || str === ".." || trimmed === "." || trimmed === "..") {
+    throw new Ring0Error(
+      `Invalid ${name}: path traversal segments '.' and '..' are not allowed`,
+      { code: "invalid_argument" },
+    );
+  }
+  if (
+    str.includes("/") ||
+    str.includes("\\") ||
+    str.includes("?") ||
+    str.includes("#") ||
+    CONTROL_CHAR_RE.test(str) ||
+    ENCODED_TRAVERSAL_RE.test(str)
+  ) {
+    throw new Ring0Error(
+      `Invalid ${name}: contains disallowed path separator, control, or encoded traversal characters`,
+      { code: "invalid_argument" },
+    );
+  }
+  return str;
+}
+
+function encodePathSegment(value: unknown, name = "path segment"): string {
+  return encodeURIComponent(validatePathSegment(name, value));
 }
 
 function stripUndefined(obj: Record<string, unknown>): Record<string, unknown> {
@@ -2026,7 +2440,7 @@ export class Ring0Client {
         ? subpath
         : `/${subpath}`
       : "";
-    return `${this.edgeUrl}/s/${encodeURIComponent(sandboxId)}/${port}${cleanSubpath}`;
+    return `${this.edgeUrl}/s/${encodePathSegment(sandboxId)}/${port}${cleanSubpath}`;
   }
 
   private async _request<T = unknown>(
@@ -2218,6 +2632,7 @@ export class Ring0Client {
       region: req.region,
       nested_kvm: req.nested_kvm,
       from_snapshot: req.from_snapshot,
+      template: req.template,
       environment: req.environment,
       third_party: req.third_party,
       idle_hibernate_secs: req.idle_hibernate_secs,
@@ -2228,6 +2643,7 @@ export class Ring0Client {
       setup_script: req.setup_script,
       ssh_authorized_keys: req.ssh_authorized_keys,
       network_policy: req.network_policy,
+      max_llm_spend_usd: req.max_llm_spend_usd,
       vlan: req.vlan,
       volumes: req.volumes,
       rewind_buffer_size: req.rewind_buffer_size,
@@ -2250,7 +2666,7 @@ export class Ring0Client {
 
   /** GET /api/v1/sandboxes/{id} */
   async getSandbox(id: string, signal?: AbortSignal): Promise<Sandbox> {
-    return this._request<Sandbox>("GET", `/sandboxes/${encodeURIComponent(id)}`, {
+    return this._request<Sandbox>("GET", `/sandboxes/${encodePathSegment(id)}`, {
       signal,
       retry: true,
     });
@@ -2268,7 +2684,7 @@ export class Ring0Client {
       hard_ttl_secs: patch.hard_ttl_secs,
       ttl_action: patch.ttl_action,
     });
-    return this._request<Sandbox>("PATCH", `/sandboxes/${encodeURIComponent(id)}`, {
+    return this._request<Sandbox>("PATCH", `/sandboxes/${encodePathSegment(id)}`, {
       body: payload,
       signal,
     });
@@ -2276,7 +2692,7 @@ export class Ring0Client {
 
   /** DELETE /api/v1/sandboxes/{id} (204 No Content) */
   async destroySandbox(id: string, signal?: AbortSignal): Promise<void> {
-    await this._request<void>("DELETE", `/sandboxes/${encodeURIComponent(id)}`, {
+    await this._request<void>("DELETE", `/sandboxes/${encodePathSegment(id)}`, {
       responseType: "empty",
       signal,
       retry: true,
@@ -2295,7 +2711,7 @@ export class Ring0Client {
     const hasBody = Object.keys(payload).length > 0;
     return this._request<HibernateResponse>(
       "POST",
-      `/sandboxes/${encodeURIComponent(id)}/hibernate`,
+      `/sandboxes/${encodePathSegment(id)}/hibernate`,
       {
         body: hasBody ? payload : undefined,
         signal,
@@ -2314,7 +2730,7 @@ export class Ring0Client {
       reason: opts.reason,
     });
     const hasBody = Object.keys(payload).length > 0;
-    return this._request<WakeResponse>("POST", `/sandboxes/${encodeURIComponent(id)}/wake`, {
+    return this._request<WakeResponse>("POST", `/sandboxes/${encodePathSegment(id)}/wake`, {
       body: hasBody ? payload : undefined,
       signal,
       timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 120_000) : this.timeoutMs,
@@ -2332,7 +2748,7 @@ export class Ring0Client {
     });
     const hasBody = Object.keys(payload).length > 0;
     const headers = opts.idempotency_key ? { "Idempotency-Key": opts.idempotency_key } : undefined;
-    return this._request<Sandbox>("POST", `/sandboxes/${encodeURIComponent(id)}/fork`, {
+    return this._request<Sandbox>("POST", `/sandboxes/${encodePathSegment(id)}/fork`, {
       body: hasBody ? payload : undefined,
       headers,
     });
@@ -2350,7 +2766,7 @@ export class Ring0Client {
     });
     return this._request<PreviewTokenResponse>(
       "POST",
-      `/sandboxes/${encodeURIComponent(id)}/preview-token`,
+      `/sandboxes/${encodePathSegment(id)}/preview-token`,
       {
         body: payload,
         signal,
@@ -2364,7 +2780,7 @@ export class Ring0Client {
       snapshot_id: req.snapshot_id,
       name: req.name,
     });
-    return this._request<Sandbox>("POST", `/sandboxes/${encodeURIComponent(id)}/recover`, {
+    return this._request<Sandbox>("POST", `/sandboxes/${encodePathSegment(id)}/recover`, {
       body: payload,
     });
   }
@@ -2376,7 +2792,7 @@ export class Ring0Client {
   ): Promise<SandboxMetricsResponse> {
     return this._request<SandboxMetricsResponse>(
       "GET",
-      `/sandboxes/${encodeURIComponent(id)}/metrics`,
+      `/sandboxes/${encodePathSegment(id)}/metrics`,
       {
         query: {
           range: query.range,
@@ -2395,7 +2811,7 @@ export class Ring0Client {
       take_final_snapshot: opts.take_final_snapshot,
     });
     const hasBody = Object.keys(payload).length > 0;
-    return this._request<StopResponse>("POST", `/sandboxes/${encodeURIComponent(id)}/stop`, {
+    return this._request<StopResponse>("POST", `/sandboxes/${encodePathSegment(id)}/stop`, {
       body: hasBody ? payload : undefined,
       signal,
     });
@@ -2447,7 +2863,7 @@ export class Ring0Client {
         : this.timeoutMs;
 
     const headers = req.idempotency_key ? { "Idempotency-Key": req.idempotency_key } : undefined;
-    return this._request<ExecResponse>("POST", `/sandboxes/${encodeURIComponent(id)}/commands`, {
+    return this._request<ExecResponse>("POST", `/sandboxes/${encodePathSegment(id)}/commands`, {
       body: payload,
       headers,
       timeoutMs,
@@ -2467,7 +2883,7 @@ export class Ring0Client {
       freeze_ttl_hours: req.freeze_ttl_hours,
     });
     const headers = req.idempotency_key ? { "Idempotency-Key": req.idempotency_key } : undefined;
-    return this._request<RunStatus>("POST", `/sandboxes/${encodeURIComponent(id)}/runs`, {
+    return this._request<RunStatus>("POST", `/sandboxes/${encodePathSegment(id)}/runs`, {
       body: payload,
       headers,
       signal,
@@ -2477,7 +2893,7 @@ export class Ring0Client {
 
   /** GET /api/v1/sandboxes/{id}/runs */
   async listRuns(id: string, signal?: AbortSignal): Promise<RunStatus[]> {
-    return this._request<RunStatus[]>("GET", `/sandboxes/${encodeURIComponent(id)}/runs`, {
+    return this._request<RunStatus[]>("GET", `/sandboxes/${encodePathSegment(id)}/runs`, {
       signal,
       retry: true,
     });
@@ -2487,7 +2903,7 @@ export class Ring0Client {
   async getRun(id: string, runId: string, signal?: AbortSignal): Promise<RunStatus> {
     return this._request<RunStatus>(
       "GET",
-      `/sandboxes/${encodeURIComponent(id)}/runs/${encodeURIComponent(runId)}`,
+      `/sandboxes/${encodePathSegment(id)}/runs/${encodePathSegment(runId)}`,
       { signal, retry: true },
     );
   }
@@ -2501,7 +2917,7 @@ export class Ring0Client {
   ): Promise<ReadRunOutputResponse> {
     return this._request<ReadRunOutputResponse>(
       "GET",
-      `/sandboxes/${encodeURIComponent(id)}/runs/${encodeURIComponent(runId)}/output`,
+      `/sandboxes/${encodePathSegment(id)}/runs/${encodePathSegment(runId)}/output`,
       {
         query: {
           offset: opts.offset,
@@ -2518,7 +2934,7 @@ export class Ring0Client {
   async cancelRun(id: string, runId: string, signal?: AbortSignal): Promise<RunStatus> {
     return this._request<RunStatus>(
       "POST",
-      `/sandboxes/${encodeURIComponent(id)}/runs/${encodeURIComponent(runId)}/cancel`,
+      `/sandboxes/${encodePathSegment(id)}/runs/${encodePathSegment(runId)}/cancel`,
       { body: {}, signal },
     );
   }
@@ -2539,7 +2955,7 @@ export class Ring0Client {
         : 0;
     return this._request<Response>(
       "POST",
-      `/sandboxes/${encodeURIComponent(id)}/commands/stream`,
+      `/sandboxes/${encodePathSegment(id)}/commands/stream`,
       {
         body: payload,
         headers: { Accept: "text/event-stream" },
@@ -2575,7 +2991,7 @@ export class Ring0Client {
     const raw = Boolean(opts.raw);
     return this._request<ReadFileResponse | Uint8Array>(
       "GET",
-      `/sandboxes/${encodeURIComponent(id)}/files`,
+      `/sandboxes/${encodePathSegment(id)}/files`,
       {
         query: {
           path,
@@ -2647,7 +3063,7 @@ export class Ring0Client {
       }
     }
 
-    return this._request<WriteFileResponse>("PUT", `/sandboxes/${encodeURIComponent(id)}/files`, {
+    return this._request<WriteFileResponse>("PUT", `/sandboxes/${encodePathSegment(id)}/files`, {
       body: payload,
       signal,
     });
@@ -2665,7 +3081,7 @@ export class Ring0Client {
   ): Promise<UpdateNetworkPolicyResponse> {
     return this._request<UpdateNetworkPolicyResponse>(
       "PUT",
-      `/sandboxes/${encodeURIComponent(id)}/network-policy`,
+      `/sandboxes/${encodePathSegment(id)}/network-policy`,
       {
         body: policy,
         signal,
@@ -2680,7 +3096,7 @@ export class Ring0Client {
   ): Promise<NetworkPolicyObservationResponse> {
     return this._request<NetworkPolicyObservationResponse>(
       "GET",
-      `/sandboxes/${encodeURIComponent(id)}/network-policy/observations`,
+      `/sandboxes/${encodePathSegment(id)}/network-policy/observations`,
       { signal, retry: true },
     );
   }
@@ -2698,7 +3114,7 @@ export class Ring0Client {
     });
     return this._request<LockNetworkPolicyResponse>(
       "POST",
-      `/sandboxes/${encodeURIComponent(id)}/network-policy/lock`,
+      `/sandboxes/${encodePathSegment(id)}/network-policy/lock`,
       { body: payload, signal },
     );
   }
@@ -2711,7 +3127,7 @@ export class Ring0Client {
   ): Promise<AllowNetworkPolicyDomainResponse> {
     return this._request<AllowNetworkPolicyDomainResponse>(
       "POST",
-      `/sandboxes/${encodeURIComponent(id)}/network-policy/allow-domain`,
+      `/sandboxes/${encodePathSegment(id)}/network-policy/allow-domain`,
       { body: { domain }, signal },
     );
   }
@@ -2728,7 +3144,7 @@ export class Ring0Client {
     });
     return this._request<RelearnNetworkPolicyResponse>(
       "POST",
-      `/sandboxes/${encodeURIComponent(id)}/network-policy/relearn`,
+      `/sandboxes/${encodePathSegment(id)}/network-policy/relearn`,
       { body: payload, signal },
     );
   }
@@ -2746,7 +3162,7 @@ export class Ring0Client {
   async listApprovals(id: string): Promise<PendingApproval[]> {
     return this._request<PendingApproval[]>(
       "GET",
-      `/sandboxes/${encodeURIComponent(id)}/approvals`,
+      `/sandboxes/${encodePathSegment(id)}/approvals`,
     );
   }
 
@@ -2777,7 +3193,7 @@ export class Ring0Client {
           });
     return this._request<ResolveApprovalResponse>(
       "POST",
-      `/sandboxes/${encodeURIComponent(id)}/approvals/${encodeURIComponent(approvalId)}`,
+      `/sandboxes/${encodePathSegment(id)}/approvals/${encodePathSegment(approvalId)}`,
       { body: payload },
     );
   }
@@ -2796,7 +3212,7 @@ export class Ring0Client {
     const hasBody = Object.keys(payload).length > 0;
     return this._request<DesktopStartResponse>(
       "POST",
-      `/sandboxes/${encodeURIComponent(id)}/desktop`,
+      `/sandboxes/${encodePathSegment(id)}/desktop`,
       {
         body: hasBody ? payload : undefined,
       },
@@ -2807,7 +3223,7 @@ export class Ring0Client {
   async stopDesktop(id: string): Promise<DesktopStopResponse> {
     return this._request<DesktopStopResponse>(
       "DELETE",
-      `/sandboxes/${encodeURIComponent(id)}/desktop`,
+      `/sandboxes/${encodePathSegment(id)}/desktop`,
     );
   }
 
@@ -2836,7 +3252,7 @@ export class Ring0Client {
     const accept = format.toLowerCase() === "webp" ? "image/webp" : "image/png";
     return this._request<DesktopScreenshotResponse | Uint8Array>(
       "POST",
-      `/sandboxes/${encodeURIComponent(id)}/desktop/screenshot`,
+      `/sandboxes/${encodePathSegment(id)}/desktop/screenshot`,
       {
         body: payload,
         headers: raw ? { Accept: accept } : undefined,
@@ -2849,7 +3265,7 @@ export class Ring0Client {
   async desktopInput(id: string, input: DesktopInputAction): Promise<DesktopInputResponse> {
     return this._request<DesktopInputResponse>(
       "POST",
-      `/sandboxes/${encodeURIComponent(id)}/desktop/input`,
+      `/sandboxes/${encodePathSegment(id)}/desktop/input`,
       {
         body: input,
       },
@@ -2868,7 +3284,7 @@ export class Ring0Client {
     const hasBody = Object.keys(payload).length > 0;
     return this._request<BrowserStartResponse>(
       "POST",
-      `/sandboxes/${encodeURIComponent(id)}/browser`,
+      `/sandboxes/${encodePathSegment(id)}/browser`,
       { body: hasBody ? payload : undefined },
     );
   }
@@ -2877,7 +3293,7 @@ export class Ring0Client {
   async stopBrowser(id: string): Promise<BrowserStopResponse> {
     return this._request<BrowserStopResponse>(
       "DELETE",
-      `/sandboxes/${encodeURIComponent(id)}/browser`,
+      `/sandboxes/${encodePathSegment(id)}/browser`,
     );
   }
 
@@ -2894,7 +3310,7 @@ export class Ring0Client {
     const hasBody = Object.keys(payload).length > 0;
     return this._request<DesktopRecordStartResponse>(
       "POST",
-      `/sandboxes/${encodeURIComponent(id)}/desktop/record`,
+      `/sandboxes/${encodePathSegment(id)}/desktop/record`,
       { body: hasBody ? payload : undefined },
     );
   }
@@ -2906,7 +3322,7 @@ export class Ring0Client {
   ): Promise<DesktopRecordStopResponse> {
     return this._request<DesktopRecordStopResponse>(
       "DELETE",
-      `/sandboxes/${encodeURIComponent(id)}/desktop/record`,
+      `/sandboxes/${encodePathSegment(id)}/desktop/record`,
       { query: { target } },
     );
   }
@@ -2918,7 +3334,7 @@ export class Ring0Client {
   ): Promise<DesktopRecordStatusResponse> {
     return this._request<DesktopRecordStatusResponse>(
       "GET",
-      `/sandboxes/${encodeURIComponent(id)}/desktop/record`,
+      `/sandboxes/${encodePathSegment(id)}/desktop/record`,
       { query: { target }, retry: true },
     );
   }
@@ -2940,7 +3356,7 @@ export class Ring0Client {
     const hasBody = Object.keys(payload).length > 0;
     return this._request<SnapshotRecord>(
       "POST",
-      `/sandboxes/${encodeURIComponent(id)}/snapshots`,
+      `/sandboxes/${encodePathSegment(id)}/snapshots`,
       {
         body: hasBody ? payload : undefined,
         signal,
@@ -2956,7 +3372,7 @@ export class Ring0Client {
 
   /** DELETE /api/v1/snapshots/{snapshot_id} (204 No Content) */
   async deleteSnapshot(snapshotId: string, signal?: AbortSignal): Promise<void> {
-    await this._request<void>("DELETE", `/snapshots/${encodeURIComponent(snapshotId)}`, {
+    await this._request<void>("DELETE", `/snapshots/${encodePathSegment(snapshotId)}`, {
       responseType: "empty",
       signal,
       retry: true,
@@ -2972,7 +3388,7 @@ export class Ring0Client {
     });
     return this._request<ScheduleRecord>(
       "POST",
-      `/sandboxes/${encodeURIComponent(id)}/schedules`,
+      `/sandboxes/${encodePathSegment(id)}/schedules`,
       {
         body: payload,
       },
@@ -2983,7 +3399,7 @@ export class Ring0Client {
   async listSchedules(id: string): Promise<ScheduleRecord[]> {
     return this._request<ScheduleRecord[]>(
       "GET",
-      `/sandboxes/${encodeURIComponent(id)}/schedules`,
+      `/sandboxes/${encodePathSegment(id)}/schedules`,
     );
   }
 
@@ -2991,7 +3407,7 @@ export class Ring0Client {
   async deleteSchedule(sandboxId: string, scheduleId: string): Promise<void> {
     await this._request<void>(
       "DELETE",
-      `/sandboxes/${encodeURIComponent(sandboxId)}/schedules/${encodeURIComponent(scheduleId)}`,
+      `/sandboxes/${encodePathSegment(sandboxId)}/schedules/${encodePathSegment(scheduleId)}`,
       { responseType: "empty" },
     );
   }
@@ -3019,7 +3435,7 @@ export class Ring0Client {
 
   /** GET /api/v1/secrets/{name} */
   async getSecret(name: string): Promise<SecretView> {
-    return this._request<SecretView>("GET", `/secrets/${encodeURIComponent(name)}`);
+    return this._request<SecretView>("GET", `/secrets/${encodePathSegment(name)}`);
   }
 
   /** PUT /api/v1/secrets/{name} */
@@ -3029,14 +3445,14 @@ export class Ring0Client {
       description: input.description,
       allowed_domains: input.allowed_domains,
     });
-    return this._request<SecretView>("PUT", `/secrets/${encodeURIComponent(name)}`, {
+    return this._request<SecretView>("PUT", `/secrets/${encodePathSegment(name)}`, {
       body: payload,
     });
   }
 
   /** DELETE /api/v1/secrets/{name} (204 No Content) */
   async deleteSecret(name: string): Promise<void> {
-    await this._request<void>("DELETE", `/secrets/${encodeURIComponent(name)}`, {
+    await this._request<void>("DELETE", `/secrets/${encodePathSegment(name)}`, {
       responseType: "empty",
     });
   }
@@ -3056,7 +3472,7 @@ export class Ring0Client {
 
   /** GET /api/v1/environments/{name} */
   async getEnvironment(name: string): Promise<EnvironmentView> {
-    return this._request<EnvironmentView>("GET", `/environments/${encodeURIComponent(name)}`);
+    return this._request<EnvironmentView>("GET", `/environments/${encodePathSegment(name)}`);
   }
 
   /** PUT /api/v1/environments/{name} */
@@ -3073,14 +3489,14 @@ export class Ring0Client {
       safe_for_third_parties: input.safe_for_third_parties,
       network_policy: input.network_policy,
     });
-    return this._request<EnvironmentView>("PUT", `/environments/${encodeURIComponent(name)}`, {
+    return this._request<EnvironmentView>("PUT", `/environments/${encodePathSegment(name)}`, {
       body: payload,
     });
   }
 
   /** DELETE /api/v1/environments/{name} (204 No Content) */
   async deleteEnvironment(name: string): Promise<void> {
-    await this._request<void>("DELETE", `/environments/${encodeURIComponent(name)}`, {
+    await this._request<void>("DELETE", `/environments/${encodePathSegment(name)}`, {
       responseType: "empty",
     });
   }
@@ -3102,7 +3518,7 @@ export class Ring0Client {
 
   /** DELETE /api/v1/ssh-keys/{id} (204 No Content) */
   async deleteSshKey(id: string): Promise<void> {
-    await this._request<void>("DELETE", `/ssh-keys/${encodeURIComponent(id)}`, {
+    await this._request<void>("DELETE", `/ssh-keys/${encodePathSegment(id)}`, {
       responseType: "empty",
     });
   }
@@ -3128,17 +3544,17 @@ export class Ring0Client {
 
   /** POST /api/v1/webhooks/{id}/rotate */
   async rotateWebhook(id: string): Promise<WebhookView> {
-    return this._request<WebhookView>("POST", `/webhooks/${encodeURIComponent(id)}/rotate`);
+    return this._request<WebhookView>("POST", `/webhooks/${encodePathSegment(id)}/rotate`);
   }
 
   /** POST /api/v1/webhooks/{id}/test */
   async testWebhook(id: string): Promise<WebhookTestResult> {
-    return this._request<WebhookTestResult>("POST", `/webhooks/${encodeURIComponent(id)}/test`);
+    return this._request<WebhookTestResult>("POST", `/webhooks/${encodePathSegment(id)}/test`);
   }
 
   /** DELETE /api/v1/webhooks/{id} (204 No Content) */
   async deleteWebhook(id: string): Promise<void> {
-    await this._request<void>("DELETE", `/webhooks/${encodeURIComponent(id)}`, {
+    await this._request<void>("DELETE", `/webhooks/${encodePathSegment(id)}`, {
       responseType: "empty",
     });
   }
@@ -3175,7 +3591,7 @@ export class Ring0Client {
     const payload = stripUndefined({
       scopes: scopes && scopes.length > 0 ? scopes : undefined,
     });
-    return this._request<ApiKeyView>("POST", `/api-keys/${encodeURIComponent(id)}/lock`, {
+    return this._request<ApiKeyView>("POST", `/api-keys/${encodePathSegment(id)}/lock`, {
       body: payload,
     });
   }
@@ -3185,7 +3601,7 @@ export class Ring0Client {
     const payload = stripUndefined({
       window_days: windowDays,
     });
-    return this._request<ApiKeyView>("POST", `/api-keys/${encodeURIComponent(id)}/relearn`, {
+    return this._request<ApiKeyView>("POST", `/api-keys/${encodePathSegment(id)}/relearn`, {
       body: payload,
     });
   }
@@ -3197,14 +3613,14 @@ export class Ring0Client {
       add_scopes: req.add_scopes,
       remove_scopes: req.remove_scopes,
     });
-    return this._request<ApiKeyView>("PATCH", `/api-keys/${encodeURIComponent(id)}/scopes`, {
+    return this._request<ApiKeyView>("PATCH", `/api-keys/${encodePathSegment(id)}/scopes`, {
       body: payload,
     });
   }
 
   /** DELETE /api/v1/api-keys/{id} (204 No Content) */
   async revokeApiKey(id: string): Promise<void> {
-    await this._request<void>("DELETE", `/api-keys/${encodeURIComponent(id)}`, {
+    await this._request<void>("DELETE", `/api-keys/${encodePathSegment(id)}`, {
       responseType: "empty",
     });
   }
@@ -3230,7 +3646,7 @@ export class Ring0Client {
     });
     const res = await this._request<{ org: OrgSummaryView }>(
       "PATCH",
-      `/orgs/${encodeURIComponent(id)}`,
+      `/orgs/${encodePathSegment(id)}`,
       { body: payload },
     );
     return res.org;
@@ -3238,7 +3654,7 @@ export class Ring0Client {
 
   /** DELETE /api/v1/orgs/{id} */
   async deleteOrg(idOrSlug: string): Promise<DeleteOrgResponse> {
-    return this._request<DeleteOrgResponse>("DELETE", `/orgs/${encodeURIComponent(idOrSlug)}`);
+    return this._request<DeleteOrgResponse>("DELETE", `/orgs/${encodePathSegment(idOrSlug)}`);
   }
 
   /** POST /api/v1/orgs/active */
@@ -3275,14 +3691,55 @@ export class Ring0Client {
 
   /** DELETE /api/v1/vlans/{id} */
   async deleteVlan(idOrSlug: string): Promise<DeleteVlanResponse> {
-    return this._request<DeleteVlanResponse>("DELETE", `/vlans/${encodeURIComponent(idOrSlug)}`);
+    return this._request<DeleteVlanResponse>("DELETE", `/vlans/${encodePathSegment(idOrSlug)}`);
+  }
+
+  /** GET /api/v1/vlans/{id}/tailscale */
+  async getVlanTailscale(idOrSlug: string, signal?: AbortSignal): Promise<VlanTailscaleResponse> {
+    return this._request<VlanTailscaleResponse>(
+      "GET",
+      `/vlans/${encodePathSegment(idOrSlug)}/tailscale`,
+      { signal, retry: true },
+    );
+  }
+
+  /** PUT /api/v1/vlans/{id}/tailscale */
+  async configureVlanTailscale(
+    idOrSlug: string,
+    req: ConfigureVlanTailscaleRequest = {},
+    signal?: AbortSignal,
+  ): Promise<VlanTailscaleResponse> {
+    const payload = stripUndefined({
+      auth_key: req.auth_key,
+      hostname: req.hostname,
+      advertise_vlan_routes: req.advertise_vlan_routes,
+      accept_tailnet_routes: req.accept_tailnet_routes,
+      allowed_tailnet_cidrs: req.allowed_tailnet_cidrs,
+    });
+    return this._request<VlanTailscaleResponse>(
+      "PUT",
+      `/vlans/${encodePathSegment(idOrSlug)}/tailscale`,
+      { body: payload, signal },
+    );
+  }
+
+  /** DELETE /api/v1/vlans/{id}/tailscale */
+  async disconnectVlanTailscale(
+    idOrSlug: string,
+    signal?: AbortSignal,
+  ): Promise<DisconnectVlanTailscaleResponse> {
+    return this._request<DisconnectVlanTailscaleResponse>(
+      "DELETE",
+      `/vlans/${encodePathSegment(idOrSlug)}/tailscale`,
+      { signal },
+    );
   }
 
   /** POST /api/v1/sandboxes/{id}/vlan */
   async attachSandboxVlan(sandboxId: string, vlan: string): Promise<Sandbox> {
     const res = await this._request<Sandbox | { sandbox: Sandbox }>(
       "POST",
-      `/sandboxes/${encodeURIComponent(sandboxId)}/vlan`,
+      `/sandboxes/${encodePathSegment(sandboxId)}/vlan`,
       { body: { vlan: vlan.trim() } },
     );
     return "sandbox" in res ? res.sandbox : res;
@@ -3292,7 +3749,7 @@ export class Ring0Client {
   async detachSandboxVlan(sandboxId: string): Promise<Sandbox> {
     const res = await this._request<Sandbox | { sandbox: Sandbox }>(
       "DELETE",
-      `/sandboxes/${encodeURIComponent(sandboxId)}/vlan`,
+      `/sandboxes/${encodePathSegment(sandboxId)}/vlan`,
     );
     return "sandbox" in res ? res.sandbox : res;
   }
@@ -3330,7 +3787,7 @@ export class Ring0Client {
   ): Promise<SignedExecutionReceipt[]> {
     const res = await this._request<
       SignedExecutionReceipt[] | { receipts?: SignedExecutionReceipt[] }
-    >("GET", `/sandboxes/${encodeURIComponent(sandboxId)}/receipts`, {
+    >("GET", `/sandboxes/${encodePathSegment(sandboxId)}/receipts`, {
       query: { limit: Math.max(1, Math.min(200, Math.round(limit))) },
       signal,
       retry: true,
@@ -3342,7 +3799,7 @@ export class Ring0Client {
   async getReceipt(receiptId: string, signal?: AbortSignal): Promise<SignedExecutionReceipt> {
     return this._request<SignedExecutionReceipt>(
       "GET",
-      `/receipts/${encodeURIComponent(receiptId)}`,
+      `/receipts/${encodePathSegment(receiptId)}`,
       { signal, retry: true },
     );
   }
@@ -3358,7 +3815,7 @@ export class Ring0Client {
     });
     return this._request<SignedExecutionReceipt>(
       "POST",
-      `/sandboxes/${encodeURIComponent(sandboxId)}/receipt`,
+      `/sandboxes/${encodePathSegment(sandboxId)}/receipt`,
       { body: payload, signal },
     );
   }
@@ -3390,11 +3847,12 @@ export class Ring0Client {
       mode: req.mode,
       labels: req.labels,
       max_compute_cost_usd: req.max_compute_cost_usd,
+      max_llm_spend_usd: req.max_llm_spend_usd,
       budgets: req.budgets,
       network_policy: req.network_policy,
       from_checkpoint_id: req.from_checkpoint_id,
     });
-    return this._request<RaceView>("POST", `/sandboxes/${encodeURIComponent(sandboxId)}/race`, {
+    return this._request<RaceView>("POST", `/sandboxes/${encodePathSegment(sandboxId)}/race`, {
       body: payload,
       signal,
       timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 120_000) : this.timeoutMs,
@@ -3413,7 +3871,7 @@ export class Ring0Client {
 
   /** GET /api/v1/races/{race_id} */
   async getRace(raceId: string, signal?: AbortSignal): Promise<RaceView> {
-    return this._request<RaceView>("GET", `/races/${encodeURIComponent(raceId)}`, {
+    return this._request<RaceView>("GET", `/races/${encodePathSegment(raceId)}`, {
       signal,
       retry: true,
     });
@@ -3425,7 +3883,7 @@ export class Ring0Client {
     path = "/workspace",
     signal?: AbortSignal,
   ): Promise<RaceDiffsResponse> {
-    return this._request<RaceDiffsResponse>("GET", `/races/${encodeURIComponent(raceId)}/diffs`, {
+    return this._request<RaceDiffsResponse>("GET", `/races/${encodePathSegment(raceId)}/diffs`, {
       query: { path: path.trim() || "/workspace" },
       signal,
     });
@@ -3444,7 +3902,7 @@ export class Ring0Client {
     });
     return this._request<PromoteRaceResponse>(
       "POST",
-      `/races/${encodeURIComponent(raceId)}/promote`,
+      `/races/${encodePathSegment(raceId)}/promote`,
       { body: payload, signal },
     );
   }
@@ -3452,11 +3910,18 @@ export class Ring0Client {
   /** DELETE /api/v1/races/{race_id} */
   async cancelRace(
     raceId: string,
-    keepBranches = false,
+    optionsOrKeepBranches: boolean | CancelRaceOptions = false,
     signal?: AbortSignal,
   ): Promise<CancelRaceResponse> {
-    return this._request<CancelRaceResponse>("DELETE", `/races/${encodeURIComponent(raceId)}`, {
-      query: keepBranches ? { keep_branches: true } : undefined,
+    const opts: CancelRaceOptions =
+      typeof optionsOrKeepBranches === "boolean"
+        ? { keep_branches: optionsOrKeepBranches }
+        : optionsOrKeepBranches;
+    const query: Record<string, boolean> = {};
+    if (opts.keep_branches) query.keep_branches = true;
+    if (opts.purge) query.purge = true;
+    return this._request<CancelRaceResponse>("DELETE", `/races/${encodePathSegment(raceId)}`, {
+      query: Object.keys(query).length > 0 ? query : undefined,
       signal,
     });
   }
@@ -3476,7 +3941,7 @@ export class Ring0Client {
 
   /** GET /api/v1/stacks/{stack_id} */
   async getStack(stackId: string, signal?: AbortSignal): Promise<StackView> {
-    return this._request<StackView>("GET", `/stacks/${encodeURIComponent(stackId)}`, {
+    return this._request<StackView>("GET", `/stacks/${encodePathSegment(stackId)}`, {
       signal,
       retry: true,
     });
@@ -3496,7 +3961,7 @@ export class Ring0Client {
 
   /** POST /api/v1/stacks/{stack_id}/hibernate */
   async hibernateStack(stackId: string, signal?: AbortSignal): Promise<StackView> {
-    return this._request<StackView>("POST", `/stacks/${encodeURIComponent(stackId)}/hibernate`, {
+    return this._request<StackView>("POST", `/stacks/${encodePathSegment(stackId)}/hibernate`, {
       body: {},
       signal,
       timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 120_000) : this.timeoutMs,
@@ -3505,7 +3970,7 @@ export class Ring0Client {
 
   /** POST /api/v1/stacks/{stack_id}/wake */
   async wakeStack(stackId: string, signal?: AbortSignal): Promise<StackView> {
-    return this._request<StackView>("POST", `/stacks/${encodeURIComponent(stackId)}/wake`, {
+    return this._request<StackView>("POST", `/stacks/${encodePathSegment(stackId)}/wake`, {
       body: {},
       signal,
       timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 120_000) : this.timeoutMs,
@@ -3522,7 +3987,7 @@ export class Ring0Client {
       name: req.name,
       mode: req.mode,
     });
-    return this._request<StackView>("POST", `/stacks/${encodeURIComponent(stackId)}/fork`, {
+    return this._request<StackView>("POST", `/stacks/${encodePathSegment(stackId)}/fork`, {
       body: payload,
       signal,
       timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 180_000) : this.timeoutMs,
@@ -3531,7 +3996,7 @@ export class Ring0Client {
 
   /** DELETE /api/v1/stacks/{stack_id} */
   async deleteStack(stackId: string, signal?: AbortSignal): Promise<DeleteStackResponse> {
-    return this._request<DeleteStackResponse>("DELETE", `/stacks/${encodeURIComponent(stackId)}`, {
+    return this._request<DeleteStackResponse>("DELETE", `/stacks/${encodePathSegment(stackId)}`, {
       signal,
     });
   }
@@ -3551,7 +4016,7 @@ export class Ring0Client {
 
   /** GET /api/v1/volumes/{id} */
   async getVolume(idOrSlug: string, signal?: AbortSignal): Promise<VolumeView> {
-    return this._request<VolumeView>("GET", `/volumes/${encodeURIComponent(idOrSlug)}`, {
+    return this._request<VolumeView>("GET", `/volumes/${encodePathSegment(idOrSlug)}`, {
       signal,
       retry: true,
     });
@@ -3563,8 +4028,33 @@ export class Ring0Client {
       name: req.name,
       size_gib: req.size_gib,
       region: req.region,
+      tainted: req.tainted,
+      dlp_action: req.dlp_action,
+      dlp_detect_pii: req.dlp_detect_pii,
+      dlp_exempt_domains: req.dlp_exempt_domains,
+      dlp_canaries: req.dlp_canaries,
     });
     return this._request<VolumeView>("POST", "/volumes", { body: payload, signal });
+  }
+
+  /** PATCH /api/v1/volumes/{id} */
+  async updateVolume(
+    idOrSlug: string,
+    req: UpdateVolumeRequest,
+    signal?: AbortSignal,
+  ): Promise<VolumeView> {
+    const payload = stripUndefined({
+      tainted: req.tainted,
+      dlp_action: req.dlp_action,
+      dlp_detect_pii: req.dlp_detect_pii,
+      dlp_exempt_domains: req.dlp_exempt_domains,
+      dlp_canaries: req.dlp_canaries,
+      reindex: req.reindex,
+    });
+    return this._request<VolumeView>("PATCH", `/volumes/${encodePathSegment(idOrSlug)}`, {
+      body: payload,
+      signal,
+    });
   }
 
   /** POST /api/v1/volumes/{id}/snapshot */
@@ -3577,7 +4067,7 @@ export class Ring0Client {
       sandbox_id: req.sandbox_id,
       revision: req.revision,
     });
-    return this._request<VolumeView>("POST", `/volumes/${encodeURIComponent(idOrSlug)}/snapshot`, {
+    return this._request<VolumeView>("POST", `/volumes/${encodePathSegment(idOrSlug)}/snapshot`, {
       body: payload,
       signal,
       timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 180_000) : this.timeoutMs,
@@ -3588,7 +4078,7 @@ export class Ring0Client {
   async deleteVolume(idOrSlug: string, signal?: AbortSignal): Promise<DeleteVolumeResponse> {
     return this._request<DeleteVolumeResponse>(
       "DELETE",
-      `/volumes/${encodeURIComponent(idOrSlug)}`,
+      `/volumes/${encodePathSegment(idOrSlug)}`,
       { signal },
     );
   }
@@ -3662,7 +4152,7 @@ export class Ring0Client {
   async getGitHubActionsIntegration(id: string): Promise<GetGitHubActionsIntegrationResponse> {
     const data = await this._request<Record<string, unknown>>(
       "GET",
-      `/integrations/github-actions/${encodeURIComponent(id)}`,
+      `/integrations/github-actions/${encodePathSegment(id)}`,
     );
     return {
       integration: unwrapGhaIntegration(data),
@@ -3697,7 +4187,7 @@ export class Ring0Client {
     });
     const data = await this._request<Record<string, unknown>>(
       "PATCH",
-      `/integrations/github-actions/${encodeURIComponent(id)}`,
+      `/integrations/github-actions/${encodePathSegment(id)}`,
       { body: payload },
     );
     const res: UpdateGitHubActionsIntegrationResponse = { integration: unwrapGhaIntegration(data) };
@@ -3711,7 +4201,7 @@ export class Ring0Client {
   async deleteGitHubActionsIntegration(id: string): Promise<DeleteGitHubActionsIntegrationResponse> {
     const res = await this._request<DeleteGitHubActionsIntegrationResponse | undefined>(
       "DELETE",
-      `/integrations/github-actions/${encodeURIComponent(id)}`,
+      `/integrations/github-actions/${encodePathSegment(id)}`,
     );
     return res ?? { deleted: true, id };
   }
@@ -3720,7 +4210,7 @@ export class Ring0Client {
   async listGitHubActionsJobs(id: string): Promise<GitHubActionsJob[]> {
     const data = await this._request<GitHubActionsJob[] | { jobs?: GitHubActionsJob[] }>(
       "GET",
-      `/integrations/github-actions/${encodeURIComponent(id)}/jobs`,
+      `/integrations/github-actions/${encodePathSegment(id)}/jobs`,
     );
     return Array.isArray(data) ? data : (data?.jobs ?? []);
   }
@@ -3748,7 +4238,7 @@ export class Ring0Client {
   async getGhaJobDetail(jobId: string): Promise<GitHubActionsJobDetail> {
     return this._request<GitHubActionsJobDetail>(
       "GET",
-      `/integrations/github-actions/jobs/${encodeURIComponent(jobId)}`,
+      `/integrations/github-actions/jobs/${encodePathSegment(jobId)}`,
     );
   }
   /**
@@ -3817,7 +4307,7 @@ export class Ring0Client {
       typeof req.timeout_secs === "number" && req.timeout_secs > 0
         ? Math.max(this.timeoutMs, (req.timeout_secs + 15) * 1000)
         : 0;
-    return this._request<Response>("POST", `/sandboxes/${encodeURIComponent(id)}/prompt`, {
+    return this._request<Response>("POST", `/sandboxes/${encodePathSegment(id)}/prompt`, {
       body: payload,
       headers: { Accept: "text/event-stream" },
       responseType: "raw",
@@ -3864,7 +4354,7 @@ export class Ring0Client {
   ): Promise<RevokeOAuthGrantResponse> {
     const res = await this._request<RevokeOAuthGrantResponse | undefined>(
       "DELETE",
-      `/oauth/grants/${encodeURIComponent(grantId)}`,
+      `/oauth/grants/${encodePathSegment(grantId)}`,
       { signal },
     );
     return res ?? { revoked: true, id: grantId };
@@ -3883,7 +4373,7 @@ export class Ring0Client {
   ): Promise<GitHubAppInstallationRepos> {
     return this._request<GitHubAppInstallationRepos>(
       "GET",
-      `/integrations/github-app/installations/${encodeURIComponent(String(installationId))}/repos`,
+      `/integrations/github-app/installations/${encodePathSegment(installationId)}/repos`,
       {
         query: {
           install_state: query.install_state,
@@ -3945,7 +4435,7 @@ export class Ring0Client {
     const hasBody = Object.keys(payload).length > 0;
     return this._request<FreezeDebugResponse>(
       "POST",
-      `/sandboxes/${encodeURIComponent(sandboxId)}/freeze-debug`,
+      `/sandboxes/${encodePathSegment(sandboxId)}/freeze-debug`,
       {
         body: hasBody ? payload : undefined,
         signal,
@@ -3967,7 +4457,7 @@ export class Ring0Client {
     const hasBody = Object.keys(payload).length > 0;
     return this._request<DebugForkResponse>(
       "POST",
-      `/receipts/${encodeURIComponent(receiptId)}/debug-fork`,
+      `/receipts/${encodePathSegment(receiptId)}/debug-fork`,
       {
         body: hasBody ? payload : undefined,
         signal,
@@ -3988,7 +4478,7 @@ export class Ring0Client {
 
   /** DELETE /api/v1/debug-artifacts/{artifact_id} (204 No Content) */
   async deleteDebugArtifact(artifactId: string, signal?: AbortSignal): Promise<void> {
-    await this._request<void>("DELETE", `/debug-artifacts/${encodeURIComponent(artifactId)}`, {
+    await this._request<void>("DELETE", `/debug-artifacts/${encodePathSegment(artifactId)}`, {
       responseType: "empty",
       signal,
       retry: true,
@@ -3999,7 +4489,7 @@ export class Ring0Client {
   async resetDoomLoop(sandboxId: string, signal?: AbortSignal): Promise<ResetDoomLoopResponse> {
     return this._request<ResetDoomLoopResponse>(
       "POST",
-      `/sandboxes/${encodeURIComponent(sandboxId)}/doom-loop/reset`,
+      `/sandboxes/${encodePathSegment(sandboxId)}/doom-loop/reset`,
       { signal },
     );
   }
@@ -4018,7 +4508,7 @@ export class Ring0Client {
     const hasBody = Object.keys(payload).length > 0;
     return this._request<CreateCheckpointResponse>(
       "POST",
-      `/sandboxes/${encodeURIComponent(sandboxId)}/checkpoints`,
+      `/sandboxes/${encodePathSegment(sandboxId)}/checkpoints`,
       {
         body: hasBody ? payload : undefined,
         signal,
@@ -4034,7 +4524,7 @@ export class Ring0Client {
   ): Promise<ListCheckpointsResponse> {
     return this._request<ListCheckpointsResponse>(
       "GET",
-      `/sandboxes/${encodeURIComponent(sandboxId)}/checkpoints`,
+      `/sandboxes/${encodePathSegment(sandboxId)}/checkpoints`,
       { signal, retry: true },
     );
   }
@@ -4054,7 +4544,7 @@ export class Ring0Client {
     const hasBody = Object.keys(payload).length > 0;
     return this._request<RewindSandboxResponse>(
       "POST",
-      `/sandboxes/${encodeURIComponent(sandboxId)}/rewind`,
+      `/sandboxes/${encodePathSegment(sandboxId)}/rewind`,
       {
         body: hasBody ? payload : undefined,
         signal,
@@ -4071,7 +4561,7 @@ export class Ring0Client {
   ): Promise<void> {
     await this._request<void>(
       "DELETE",
-      `/sandboxes/${encodeURIComponent(sandboxId)}/checkpoints/${encodeURIComponent(checkpointId)}`,
+      `/sandboxes/${encodePathSegment(sandboxId)}/checkpoints/${encodePathSegment(checkpointId)}`,
       { responseType: "empty", signal, retry: true },
     );
   }
@@ -4105,14 +4595,14 @@ export class Ring0Client {
   async getCassette(cassetteId: string, signal?: AbortSignal): Promise<EgressCassetteDetail> {
     return this._request<EgressCassetteDetail>(
       "GET",
-      `/cassettes/${encodeURIComponent(cassetteId)}`,
+      `/cassettes/${encodePathSegment(cassetteId)}`,
       { signal, retry: true },
     );
   }
 
   /** DELETE /api/v1/cassettes/{cassette_id} (204 No Content) */
   async deleteCassette(cassetteId: string, signal?: AbortSignal): Promise<void> {
-    await this._request<void>("DELETE", `/cassettes/${encodeURIComponent(cassetteId)}`, {
+    await this._request<void>("DELETE", `/cassettes/${encodePathSegment(cassetteId)}`, {
       responseType: "empty",
       signal,
       retry: true,
@@ -4123,9 +4613,214 @@ export class Ring0Client {
   async flushVcr(sandboxId: string, signal?: AbortSignal): Promise<FlushVcrResponse> {
     return this._request<FlushVcrResponse>(
       "POST",
-      `/sandboxes/${encodeURIComponent(sandboxId)}/vcr/flush`,
+      `/sandboxes/${encodePathSegment(sandboxId)}/vcr/flush`,
       { signal },
     );
+  }
+
+  // -------------------------------------------------------------------------
+  // Custom Templates & Per-Org Warm Pools
+  // -------------------------------------------------------------------------
+
+  /** GET /api/v1/templates */
+  async listTemplates(signal?: AbortSignal): Promise<ListTemplatesResponse> {
+    const data = await this._request<Partial<ListTemplatesResponse>>("GET", "/templates", {
+      signal,
+      retry: true,
+    });
+    return {
+      templates: data?.templates ?? [],
+      official_templates: data?.official_templates ?? [],
+    };
+  }
+
+  /** POST /api/v1/templates */
+  async createTemplate(req: CreateTemplateRequest, signal?: AbortSignal): Promise<TemplateRecord> {
+    const payload = stripUndefined({
+      name: req.name,
+      slug: req.slug,
+      description: req.description,
+      base_image: req.base_image,
+      dockerfile: req.dockerfile,
+      setup_script: req.setup_script,
+      env_vars: req.env_vars,
+      warm_pool_size: req.warm_pool_size,
+      warm_pool_tier: req.warm_pool_tier,
+      build: req.build,
+      build_async: req.build_async,
+    });
+    const res = await this._request<TemplateRecord | { template: TemplateRecord }>(
+      "POST",
+      "/templates",
+      {
+        body: payload,
+        signal,
+        timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 240_000) : this.timeoutMs,
+      },
+    );
+    return "template" in res ? res.template : res;
+  }
+
+  /** GET /api/v1/templates/{id} */
+  async getTemplate(idOrSlug: string, signal?: AbortSignal): Promise<GetTemplateResponse> {
+    return this._request<GetTemplateResponse>(
+      "GET",
+      `/templates/${encodePathSegment(idOrSlug)}`,
+      { signal, retry: true },
+    );
+  }
+
+  /** PATCH /api/v1/templates/{id} */
+  async updateTemplate(
+    idOrSlug: string,
+    req: UpdateTemplateRequest,
+    signal?: AbortSignal,
+  ): Promise<TemplateRecord> {
+    const payload = stripUndefined({
+      description: req.description,
+      dockerfile: req.dockerfile,
+      setup_script: req.setup_script,
+      env_vars: req.env_vars,
+      warm_pool_size: req.warm_pool_size,
+      warm_pool_tier: req.warm_pool_tier,
+    });
+    const res = await this._request<TemplateRecord | { template: TemplateRecord }>(
+      "PATCH",
+      `/templates/${encodePathSegment(idOrSlug)}`,
+      { body: payload, signal },
+    );
+    return "template" in res ? res.template : res;
+  }
+
+  /** DELETE /api/v1/templates/{id} */
+  async deleteTemplate(idOrSlug: string, signal?: AbortSignal): Promise<DeleteTemplateResponse> {
+    return this._request<DeleteTemplateResponse>(
+      "DELETE",
+      `/templates/${encodePathSegment(idOrSlug)}`,
+      { signal },
+    );
+  }
+
+  /** POST /api/v1/templates/{id}/build */
+  async buildTemplate(
+    idOrSlug: string,
+    req: BuildTemplateRequest = {},
+    signal?: AbortSignal,
+  ): Promise<TemplateRecord> {
+    const payload = stripUndefined({
+      build_async: req.build_async,
+    });
+    const res = await this._request<TemplateRecord | { template: TemplateRecord }>(
+      "POST",
+      `/templates/${encodePathSegment(idOrSlug)}/build`,
+      {
+        body: payload,
+        signal,
+        timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 240_000) : this.timeoutMs,
+      },
+    );
+    return "template" in res ? res.template : res;
+  }
+
+  // -------------------------------------------------------------------------
+  // One-Tap Slack Interactive Approvals
+  // -------------------------------------------------------------------------
+
+  /** GET /api/v1/integrations/slack-approvals */
+  async getSlackApprovals(signal?: AbortSignal): Promise<SlackApprovalsResponse> {
+    return this._request<SlackApprovalsResponse>("GET", "/integrations/slack-approvals", {
+      signal,
+      retry: true,
+    });
+  }
+
+  /** PUT /api/v1/integrations/slack-approvals */
+  async configureSlackApprovals(
+    req: ConfigureSlackApprovalsRequest,
+    signal?: AbortSignal,
+  ): Promise<SlackApprovalsResponse> {
+    const payload = stripUndefined({
+      enabled: req.enabled,
+      channel_id: req.channel_id,
+      workspace_name: req.workspace_name,
+      bot_token: req.bot_token,
+      signing_secret: req.signing_secret,
+    });
+    return this._request<SlackApprovalsResponse>("PUT", "/integrations/slack-approvals", {
+      body: payload,
+      signal,
+    });
+  }
+
+  /** DELETE /api/v1/integrations/slack-approvals */
+  async deleteSlackApprovals(signal?: AbortSignal): Promise<DeleteSlackApprovalsResponse> {
+    return this._request<DeleteSlackApprovalsResponse>("DELETE", "/integrations/slack-approvals", {
+      signal,
+    });
+  }
+
+  /** POST /api/v1/integrations/slack-approvals/test */
+  async testSlackApprovals(signal?: AbortSignal): Promise<TestSlackApprovalsResponse> {
+    return this._request<TestSlackApprovalsResponse>("POST", "/integrations/slack-approvals/test", {
+      body: {},
+      signal,
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Batch Evals
+  // -------------------------------------------------------------------------
+
+  /** GET /api/v1/evals */
+  async listEvals(signal?: AbortSignal): Promise<EvalRunRecord[]> {
+    const data = await this._request<EvalRunRecord[] | { evals?: EvalRunRecord[] }>(
+      "GET",
+      "/evals",
+      { signal, retry: true },
+    );
+    return Array.isArray(data) ? data : (data?.evals ?? []);
+  }
+
+  /** POST /api/v1/evals */
+  async createEval(req: CreateEvalRequest, signal?: AbortSignal): Promise<EvalRunRecord> {
+    const payload = stripUndefined({
+      name: req.name,
+      tasks: req.tasks,
+      max_concurrency: req.max_concurrency,
+      timeout_secs: req.timeout_secs,
+      template: req.template,
+      from_snapshot: req.from_snapshot,
+      size: req.size,
+      region: req.region,
+      volumes: req.volumes,
+      cassette_id: req.cassette_id,
+      vcr_on_miss: req.vcr_on_miss,
+      network_policy: req.network_policy,
+      max_llm_spend_usd: req.max_llm_spend_usd,
+      freeze_on_failure: req.freeze_on_failure,
+    });
+    const res = await this._request<EvalRunRecord | { eval: EvalRunRecord }>("POST", "/evals", {
+      body: payload,
+      signal,
+    });
+    return "eval" in res ? res.eval : res;
+  }
+
+  /** GET /api/v1/evals/{eval_id} */
+  async getEval(evalId: string, signal?: AbortSignal): Promise<EvalRunRecord> {
+    const res = await this._request<EvalRunRecord | { eval: EvalRunRecord }>(
+      "GET",
+      `/evals/${encodePathSegment(evalId)}`,
+      { signal, retry: true },
+    );
+    return "eval" in res ? res.eval : res;
+  }
+
+  /** DELETE /api/v1/evals/{eval_id} */
+  async deleteEval(evalId: string, signal?: AbortSignal): Promise<DeleteEvalResponse> {
+    return this._request<DeleteEvalResponse>("DELETE", `/evals/${encodePathSegment(evalId)}`, {
+      signal,
+    });
   }
 }
 

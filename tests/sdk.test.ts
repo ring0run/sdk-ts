@@ -11,6 +11,7 @@ import {
   Ring0Client,
   Ring0Error,
   createClient,
+  validatePathSegment,
 } from "../src/index.js";
 
 const PNG_HEADER = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
@@ -1997,6 +1998,8 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
               max_debug_artifact_ttl_hours: 24,
               max_vcr_cassettes: 25,
               max_vcr_storage_mib: 250,
+              max_custom_templates: 2,
+              max_custom_warm_pool_vms: 0,
               max_sleeping_storage_mib: 25600,
               audit_retention_days: 7,
               idle_cleanup_days: 14,
@@ -2018,6 +2021,8 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
     assert.equal(plans.plans[0].max_forensic_storage_mib, 10240);
     assert.equal(plans.plans[0].max_debug_artifacts, 2);
     assert.equal(plans.plans[0].max_vcr_cassettes, 25);
+    assert.equal(plans.plans[0].max_custom_templates, 2);
+    assert.equal(plans.plans[0].max_custom_warm_pool_vms, 0);
     assert.equal(plans.plans[0].max_sleeping_storage_mib, 25600);
     assert.equal(plans.plans[0].shared_slack_support, false);
     await client.getNetworkPolicyObservations("sbx-1");
@@ -2175,8 +2180,8 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
       }
       assert.equal(
         catalog.tools.length,
-        139,
-        `expected 139 canonical MCP tools in contracts/mcp/tools.json, got ${catalog.tools.length}`,
+        157,
+        `expected 157 canonical MCP tools in contracts/mcp/tools.json, got ${catalog.tools.length}`,
       );
       assert.deepEqual(
         missing,
@@ -2693,5 +2698,675 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
     ]) {
       assert.ok(visited.includes(expected), `expected call ${expected}`);
     }
+  });
+
+  it("supports all Wave 3 endpoints and enhanced schemas (templates, slack approvals, evals, vlan tailscale, volume DLP, LLM spend caps, multi-host stacks)", async () => {
+    const calls: Array<{ method: string; url: string; body?: Record<string, any> }> = [];
+
+    const sampleTemplate = {
+      id: "tpl-0123456789ab",
+      org_id: "org_default",
+      slug: "my-python-agent",
+      name: "My Python Agent",
+      description: "Python 3.13 + pytest",
+      base_image: "ubuntu-24.04",
+      dockerfile: "FROM ubuntu-24.04\nRUN pip3 install pytest",
+      setup_script: "",
+      env_vars: { APP_ENV: "eval" },
+      latest_version: 1,
+      latest_snapshot_id: "snap-tpl-1",
+      r2_sandbox_id: "bld-01",
+      r2_snapshot_name: "snap-tpl-1",
+      build_status: "ready",
+      build_log: "installed pytest",
+      build_error: null,
+      warm_pool_size: 1,
+      warm_pool_tier: "small",
+      versions: [
+        {
+          version: 1,
+          snapshot_id: "snap-tpl-1",
+          delta_mib: 64,
+          created_at: "2026-04-01T00:00:00Z",
+        },
+      ],
+      created_at: "2026-04-01T00:00:00Z",
+      updated_at: "2026-04-01T00:00:00Z",
+    };
+
+    const sampleOfficialTemplate = {
+      id: "official-ubuntu-24.04",
+      slug: "ubuntu-24.04",
+      name: "Ubuntu 24.04 LTS",
+      description: "Default golden image",
+      base_image: "ubuntu-24.04",
+      official: true,
+      is_default: true,
+      default_size: "default",
+      tags: ["default", "ubuntu"],
+    };
+
+    const sampleSlack = {
+      integration: {
+        configured: true,
+        enabled: true,
+        channel_id: "C0123456789",
+        workspace_name: "Ring0 Ops",
+        bot_token_preview: "xoxb-***1234",
+        signing_secret_preview: "abcd***wxyz",
+        last_notified_at: "2026-04-01T00:05:00Z",
+        last_error: null,
+        created_at: "2026-04-01T00:00:00Z",
+        updated_at: "2026-04-01T00:05:00Z",
+      },
+      interact_url: "https://api.ring0.run/api/v1/integrations/slack-approvals/interact",
+    };
+
+    const sampleEval = {
+      id: "eval-0123456789ab",
+      org_id: "org_default",
+      name: "swe-smoke",
+      status: "completed",
+      config: {
+        size: "small",
+        region: "us-east",
+        template: "my-python-agent@v1",
+        from_snapshot: null,
+        volumes: [{ volume: "vol-dlp-1", mount_path: "/data", read_only: true }],
+        cassette_id: "cas-01",
+        vcr_on_miss: "fail",
+        network_policy: null,
+        max_llm_spend_usd: 2.5,
+        max_concurrency: 4,
+        timeout_secs: 300,
+        freeze_on_failure: true,
+      },
+      tasks: [
+        {
+          id: "task-1",
+          name: "unit-check",
+          command: "pytest -q",
+          grade_command: "test -f passed.txt",
+          status: "passed",
+          sandbox_id: "sbx-eval-01",
+          exit_code: 0,
+          grade_exit_code: 0,
+          duration_ms: 1450,
+          stdout_tail: "1 passed\n",
+          stderr_tail: "",
+          compute_cost_usd: 0.0002,
+          llm_spend_usd: 0.041,
+          receipt_id: "rcpt-eval-1",
+          debug_artifact_id: null,
+          error: null,
+          started_at: "2026-04-01T00:00:01Z",
+          finished_at: "2026-04-01T00:00:02Z",
+        },
+      ],
+      summary: {
+        total_tasks: 1,
+        completed_tasks: 1,
+        passed_tasks: 1,
+        failed_tasks: 0,
+        cancelled_tasks: 0,
+        pass_rate: 1.0,
+        total_compute_cost_usd: 0.0002,
+        total_llm_spend_usd: 0.041,
+        total_duration_ms: 1450,
+      },
+      created_at: "2026-04-01T00:00:00Z",
+      updated_at: "2026-04-01T00:00:02Z",
+      finished_at: "2026-04-01T00:00:02Z",
+    };
+
+    const sampleTailscaleResp = {
+      vlan_id: "vlan-1",
+      vlan_slug: "prod-mesh",
+      vlan_cidr: "10.200.1.0/24",
+      vni: 10001,
+      configured: true,
+      config: {
+        enabled: true,
+        hostname: "ring0-prod-mesh",
+        auth_key_preview: "tskey-***9999",
+        advertise_vlan_routes: true,
+        accept_tailnet_routes: true,
+        allowed_tailnet_cidrs: ["100.64.0.0/10"],
+        node_id: "ny2-epyc-01",
+        updated_at: "2026-04-01T00:00:00Z",
+      },
+      status: {
+        vlan_id: "vlan-1",
+        state: "connected",
+        tailscale_ip: "100.64.12.34",
+        hostname: "ring0-prod-mesh",
+        advertise_vlan_routes: true,
+        accept_tailnet_routes: true,
+        allowed_tailnet_cidrs: ["100.64.0.0/10"],
+        advertised_routes: ["10.200.1.0/24"],
+        peer_count: 3,
+        last_error: null,
+        tailscaled_available: true,
+      },
+      failed_sync_sandbox_ids: [],
+    };
+
+    const sampleTaintedVolume = {
+      id: "vol-dlp-1",
+      org_id: "org_default",
+      name: "Customer Exports",
+      slug: "customer-exports",
+      node_id: "ny2-epyc-01",
+      region: "us-east",
+      size_gib: 20,
+      latest_revision: "v1",
+      revisions: [{ revision: "v1", created_at: "2026-04-01T00:00:00Z" }],
+      tainted: true,
+      dlp_action: "block",
+      dlp_detect_pii: true,
+      dlp_exempt_domains: ["api.internal.example"],
+      dlp_canary_count: 1,
+      dlp_shingle_count: 128,
+      created_at: "2026-04-01T00:00:00Z",
+      updated_at: "2026-04-01T00:01:00Z",
+    };
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const u = new URL(String(input));
+      const method = init?.method ?? "GET";
+      const pathAndQuery = `${u.pathname}${u.search}`;
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, any>) : undefined;
+      calls.push({ method, url: pathAndQuery, body });
+
+      const json = (data: unknown, status = 200) =>
+        new Response(JSON.stringify(data), {
+          status,
+          headers: { "Content-Type": "application/json" },
+        });
+
+      // Enhanced sandbox, race, receipt, policy observations, stack
+      if (method === "POST" && u.pathname === "/api/v1/sandboxes") {
+        return json(
+          {
+            id: "sbx-w3-1",
+            name: body?.name ?? "sbx-w3-1",
+            size: "small",
+            region: "us-east",
+            state: "running",
+            nested_kvm: false,
+            generation: 1,
+            created_at: "2026-04-01T00:00:00Z",
+          },
+          201,
+        );
+      }
+      if (method === "POST" && u.pathname === "/api/v1/sandboxes/sbx-w3-1/race") {
+        return json(
+          {
+            race: {
+              id: "race-w3-1",
+              org_id: "org_default",
+              source_sandbox_id: "sbx-w3-1",
+              status: "running",
+              budget_group_id: "bg-w3-1",
+              max_llm_spend_usd: body?.max_llm_spend_usd ?? null,
+              branch_ids: ["sbx-b1", "sbx-b2"],
+              created_at: "2026-04-01T00:00:00Z",
+              updated_at: "2026-04-01T00:00:00Z",
+            },
+            branches: [],
+            total_compute_cost_usd: 0,
+          },
+          201,
+        );
+      }
+      if (method === "DELETE" && u.pathname === "/api/v1/races/race-w3-1") {
+        if (u.searchParams.get("purge") === "true") {
+          return json({
+            race: {
+              id: "race-w3-1",
+              org_id: "org_default",
+              source_sandbox_id: "sbx-w3-1",
+              status: "cancelled",
+              budget_group_id: "bg-w3-1",
+              branch_ids: ["sbx-b1", "sbx-b2"],
+              created_at: "2026-04-01T00:00:00Z",
+              updated_at: "2026-04-01T00:00:01Z",
+            },
+            race_id: "race-w3-1",
+            deleted: true,
+            purged: true,
+            reaped_sandbox_ids: ["sbx-b1", "sbx-b2"],
+            failed_reap_sandbox_ids: [],
+          });
+        }
+        return json({
+          deleted: true,
+          race_id: "race-w3-1",
+          previous_status: "promoted",
+        });
+      }
+      if (method === "GET" && u.pathname === "/api/v1/sandboxes/sbx-w3-1/network-policy/observations") {
+        return json({
+          sandbox_id: "sbx-w3-1",
+          outbound: "allow",
+          auto_locked: false,
+          allow_domains: ["api.anthropic.com"],
+          observed_domains: [],
+          blocked_domains: [],
+          suggested_wildcards: [],
+          doom_loop_status: {
+            enabled: true,
+            triggered: false,
+            estimated_spend_usd: 0.42,
+            group_estimated_spend_usd: 1.25,
+            total_input_tokens: 12000,
+            total_output_tokens: 3000,
+            total_cache_read_tokens: 4500,
+            consecutive_error_count: 0,
+            stalled_turns: 0,
+            turn_seq: 3,
+            action: "hibernate",
+            by_model: [
+              {
+                model: "claude-sonnet-4-6",
+                turns: 3,
+                input_tokens: 12000,
+                output_tokens: 3000,
+                cache_read_tokens: 4500,
+                estimated_spend_usd: 0.42,
+              },
+            ],
+          },
+          dlp_status: {
+            enabled: true,
+            indexed_shingles: 128,
+            canary_count: 1,
+            tier1_blocks: 1,
+            tier2_blocks: 0,
+            approval_holds: 2,
+            last_blocked_reason: "canary_match",
+            last_blocked_unix: 1700000200,
+          },
+        });
+      }
+      if (method === "GET" && u.pathname === "/api/v1/receipts/rcpt-w3-1") {
+        return json({
+          id: "rcpt-w3-1",
+          org_id: "org_default",
+          sandbox_id: "sbx-w3-1",
+          trigger: "stop",
+          key_id: "r0-ed25519-abc123",
+          payload_sha256: "deadbeef",
+          issued_at: "2026-04-01T00:00:00Z",
+          envelope: { payloadType: "application/vnd.ring0.execution-receipt+json;v=1", payload: "", signatures: [] },
+          receipt: {
+            schema_version: "ring0.execution_receipt.v1",
+            receipt_id: "rcpt-w3-1",
+            issuer: "https://ring0.run",
+            issued_at: "2026-04-01T00:00:00Z",
+            trigger: "stop",
+            org_id: "org_default",
+            sandbox_id: "sbx-w3-1",
+            node_id: "ny2-epyc-01",
+            size: "small",
+            generation: 1,
+            state_at_issue: "stopped",
+            started_at: "2026-04-01T00:00:00Z",
+            ended_at: "2026-04-01T00:01:00Z",
+            active_secs: 60,
+            compute_cost_usd: 0.0004,
+            egress: {
+              outbound_mode: "allow",
+              raw_ip_egress_blocked: true,
+              allowed_domains: [],
+              observed_domains: [],
+              blocked_domains: [],
+              credential_rules_count: 0,
+              budget_rules_count: 0,
+              approval_rules_count: 0,
+            },
+            approvals: [],
+            llm_spend_usd: 0.42,
+            llm_input_tokens: 12000,
+            llm_output_tokens: 3000,
+            llm_cache_read_tokens: 4500,
+          },
+        });
+      }
+      if (method === "GET" && u.pathname === "/api/v1/stacks/stk-mh-1") {
+        return json({
+          stack: {
+            id: "stk-mh-1",
+            org_id: "org_default",
+            name: "distributed-stack",
+            vlan_id: "vlan-1",
+            node_id: "ny2-epyc-01",
+            members: [
+              { service_name: "api", sandbox_id: "sbx-a", node_id: "ny2-epyc-01" },
+              { service_name: "db", sandbox_id: "sbx-b", node_id: "ny2-epyc-02" },
+            ],
+            created_at: "2026-04-01T00:00:00Z",
+            updated_at: "2026-04-01T00:00:00Z",
+          },
+          node_ids: ["ny2-epyc-01", "ny2-epyc-02"],
+          multi_host: true,
+          members: [
+            { service_name: "api", internal_hostname: "api.internal", sandbox_id: "sbx-a", node_id: "ny2-epyc-01" },
+            { service_name: "db", internal_hostname: "db.internal", sandbox_id: "sbx-b", node_id: "ny2-epyc-02" },
+          ],
+        });
+      }
+
+      // Volumes + DLP
+      if (method === "POST" && u.pathname === "/api/v1/volumes") {
+        return json(sampleTaintedVolume, 201);
+      }
+      if (method === "PATCH" && u.pathname === "/api/v1/volumes/vol-dlp-1") {
+        return json({ ...sampleTaintedVolume, dlp_action: body?.dlp_action ?? "block" });
+      }
+
+      // VLAN Tailscale
+      if (method === "GET" && u.pathname === "/api/v1/vlans/vlan-1/tailscale") {
+        return json(sampleTailscaleResp);
+      }
+      if (method === "PUT" && u.pathname === "/api/v1/vlans/vlan-1/tailscale") {
+        return json(sampleTailscaleResp);
+      }
+      if (method === "DELETE" && u.pathname === "/api/v1/vlans/vlan-1/tailscale") {
+        return json({
+          disconnected: true,
+          vlan_id: "vlan-1",
+          vlan_slug: "prod-mesh",
+          status: { ...sampleTailscaleResp.status, state: "disconnected" },
+          failed_sync_sandbox_ids: [],
+        });
+      }
+
+      // Templates
+      if (method === "GET" && u.pathname === "/api/v1/templates") {
+        return json({ templates: [sampleTemplate], official_templates: [sampleOfficialTemplate] });
+      }
+      if (method === "POST" && u.pathname === "/api/v1/templates") {
+        return json({ template: sampleTemplate }, 201);
+      }
+      if (method === "GET" && u.pathname === "/api/v1/templates/my-python-agent") {
+        return json({ template: sampleTemplate, official: false });
+      }
+      if (method === "PATCH" && u.pathname === "/api/v1/templates/tpl-0123456789ab") {
+        return json({ template: { ...sampleTemplate, warm_pool_size: body?.warm_pool_size ?? 2 } });
+      }
+      if (method === "POST" && u.pathname === "/api/v1/templates/tpl-0123456789ab/build") {
+        return json({ template: { ...sampleTemplate, latest_version: 2 } });
+      }
+      if (method === "DELETE" && u.pathname === "/api/v1/templates/tpl-0123456789ab") {
+        return json({ deleted: true, template_id: "tpl-0123456789ab", slug: "my-python-agent" });
+      }
+
+      // Slack Approvals
+      if (method === "GET" && u.pathname === "/api/v1/integrations/slack-approvals") {
+        return json(sampleSlack);
+      }
+      if (method === "PUT" && u.pathname === "/api/v1/integrations/slack-approvals") {
+        return json(sampleSlack);
+      }
+      if (method === "POST" && u.pathname === "/api/v1/integrations/slack-approvals/test") {
+        return json({ ok: true, channel_id: "C0123456789" });
+      }
+      if (method === "DELETE" && u.pathname === "/api/v1/integrations/slack-approvals") {
+        return json({ deleted: true });
+      }
+
+      // Batch Evals
+      if (method === "GET" && u.pathname === "/api/v1/evals") {
+        return json({ evals: [sampleEval] });
+      }
+      if (method === "POST" && u.pathname === "/api/v1/evals") {
+        return json({ eval: sampleEval }, 201);
+      }
+      if (method === "GET" && u.pathname === "/api/v1/evals/eval-0123456789ab") {
+        return json({ eval: sampleEval });
+      }
+      if (method === "DELETE" && u.pathname === "/api/v1/evals/eval-0123456789ab") {
+        return json({ deleted: true, eval_id: "eval-0123456789ab" });
+      }
+
+      return json({ error: "not_found", path: pathAndQuery }, 404);
+    };
+
+    const client = new Ring0Client({ apiUrl: "https://api.test", apiKey: VALID_KEY, fetch: mockFetch });
+
+    // Enhanced createSandbox, startRace, cancelRace (purge + finished), observations, receipt, stack
+    await client.createSandbox({
+      name: "w3-worker",
+      template: "my-python-agent@v1",
+      max_llm_spend_usd: 5.0,
+    });
+    assert.equal(calls.at(-1)?.body?.template, "my-python-agent@v1");
+    assert.equal(calls.at(-1)?.body?.max_llm_spend_usd, 5.0);
+
+    const raceView = await client.startRace("sbx-w3-1", {
+      count: 2,
+      max_llm_spend_usd: 10.0,
+    });
+    assert.equal(raceView.race.max_llm_spend_usd, 10.0);
+
+    const purgedRace = await client.cancelRace("race-w3-1", { keep_branches: false, purge: true });
+    assert.equal(purgedRace.purged, true);
+    assert.equal(purgedRace.deleted, true);
+    assert.equal(calls.at(-1)?.url, "/api/v1/races/race-w3-1?purge=true");
+
+    const deletedFinishedRace = await client.cancelRace("race-w3-1");
+    assert.equal(deletedFinishedRace.deleted, true);
+    assert.equal(deletedFinishedRace.previous_status, "promoted");
+
+    const obs = await client.getNetworkPolicyObservations("sbx-w3-1");
+    assert.equal(obs.doom_loop_status?.group_estimated_spend_usd, 1.25);
+    assert.equal(obs.doom_loop_status?.total_cache_read_tokens, 4500);
+    assert.equal(obs.doom_loop_status?.by_model?.[0]?.model, "claude-sonnet-4-6");
+    assert.equal(obs.dlp_status?.enabled, true);
+    assert.equal(obs.dlp_status?.approval_holds, 2);
+
+    const receipt = await client.getReceipt("rcpt-w3-1");
+    assert.equal(receipt.receipt.llm_spend_usd, 0.42);
+    assert.equal(receipt.receipt.llm_input_tokens, 12000);
+    assert.equal(receipt.receipt.llm_output_tokens, 3000);
+    assert.equal(receipt.receipt.llm_cache_read_tokens, 4500);
+
+    const mhStack = await client.getStack("stk-mh-1");
+    assert.deepEqual(mhStack.node_ids, ["ny2-epyc-01", "ny2-epyc-02"]);
+    assert.equal(mhStack.multi_host, true);
+    assert.equal(mhStack.members[1]?.node_id, "ny2-epyc-02");
+
+    // Tainted volumes + PATCH /volumes/{id}
+    const createdVol = await client.createVolume({
+      name: "Customer Exports",
+      size_gib: 20,
+      tainted: true,
+      dlp_action: "block",
+      dlp_detect_pii: true,
+      dlp_exempt_domains: ["api.internal.example"],
+      dlp_canaries: ["CANARY-SECRET-123"],
+    });
+    assert.equal(createdVol.tainted, true);
+    assert.equal(createdVol.dlp_canary_count, 1);
+
+    const updatedVol = await client.updateVolume("vol-dlp-1", {
+      dlp_action: "approval_hold",
+      reindex: true,
+    });
+    assert.equal(updatedVol.dlp_action, "approval_hold");
+    assert.equal(calls.at(-1)?.body?.reindex, true);
+
+    // VLAN Tailscale
+    const tsGet = await client.getVlanTailscale("vlan-1");
+    assert.equal(tsGet.configured, true);
+    assert.equal(tsGet.status?.tailscale_ip, "100.64.12.34");
+
+    const tsPut = await client.configureVlanTailscale("vlan-1", {
+      auth_key: "tskey-auth-example-123456",
+      hostname: "ring0-prod-mesh",
+      advertise_vlan_routes: true,
+      accept_tailnet_routes: true,
+      allowed_tailnet_cidrs: ["100.64.0.0/10"],
+    });
+    assert.equal(tsPut.config?.hostname, "ring0-prod-mesh");
+
+    const tsDel = await client.disconnectVlanTailscale("vlan-1");
+    assert.equal(tsDel.disconnected, true);
+
+    // Custom Templates
+    const tplList = await client.listTemplates();
+    assert.equal(tplList.templates.length, 1);
+    assert.equal(tplList.official_templates.length, 1);
+
+    const tplCreated = await client.createTemplate({
+      name: "My Python Agent",
+      dockerfile: "FROM ubuntu-24.04\nRUN pip3 install pytest",
+      warm_pool_size: 1,
+      warm_pool_tier: "small",
+      build: true,
+    });
+    assert.equal(tplCreated.id, "tpl-0123456789ab");
+
+    const tplGot = await client.getTemplate("my-python-agent");
+    assert.equal(tplGot.official, false);
+
+    const tplUpdated = await client.updateTemplate("tpl-0123456789ab", { warm_pool_size: 2 });
+    assert.equal(tplUpdated.warm_pool_size, 2);
+
+    const tplBuilt = await client.buildTemplate("tpl-0123456789ab", { build_async: false });
+    assert.equal(tplBuilt.latest_version, 2);
+
+    const tplDeleted = await client.deleteTemplate("tpl-0123456789ab");
+    assert.equal(tplDeleted.deleted, true);
+
+    // Slack Approvals
+    const slackGet = await client.getSlackApprovals();
+    assert.equal(slackGet.integration.enabled, true);
+
+    const slackPut = await client.configureSlackApprovals({
+      enabled: true,
+      channel_id: "C0123456789",
+      workspace_name: "Ring0 Ops",
+      bot_token: "xoxb-test-token-1234",
+      signing_secret: "secret-signing-key-1234",
+    });
+    assert.equal(slackPut.interact_url.endsWith("/integrations/slack-approvals/interact"), true);
+
+    const slackTest = await client.testSlackApprovals();
+    assert.equal(slackTest.ok, true);
+
+    const slackDel = await client.deleteSlackApprovals();
+    assert.equal(slackDel.deleted, true);
+
+    // Batch Evals
+    const evalCreated = await client.createEval({
+      name: "swe-smoke",
+      template: "my-python-agent@v1",
+      max_concurrency: 4,
+      max_llm_spend_usd: 2.5,
+      freeze_on_failure: true,
+      tasks: [{ id: "task-1", command: "pytest -q", grade_command: "test -f passed.txt" }],
+    });
+    assert.equal(evalCreated.id, "eval-0123456789ab");
+    assert.equal(evalCreated.summary.pass_rate, 1.0);
+
+    const evals = await client.listEvals();
+    assert.equal(evals.length, 1);
+
+    const evalGot = await client.getEval("eval-0123456789ab");
+    assert.equal(evalGot.tasks[0]?.receipt_id, "rcpt-eval-1");
+
+    const evalDeleted = await client.deleteEval("eval-0123456789ab");
+    assert.equal(evalDeleted.deleted, true);
+
+    const visited = calls.map((c) => `${c.method} ${c.url.split("?")[0]}`);
+    for (const expected of [
+      "GET /api/v1/evals",
+      "POST /api/v1/evals",
+      "GET /api/v1/evals/eval-0123456789ab",
+      "DELETE /api/v1/evals/eval-0123456789ab",
+      "GET /api/v1/integrations/slack-approvals",
+      "PUT /api/v1/integrations/slack-approvals",
+      "DELETE /api/v1/integrations/slack-approvals",
+      "POST /api/v1/integrations/slack-approvals/test",
+      "GET /api/v1/templates",
+      "POST /api/v1/templates",
+      "GET /api/v1/templates/my-python-agent",
+      "PATCH /api/v1/templates/tpl-0123456789ab",
+      "DELETE /api/v1/templates/tpl-0123456789ab",
+      "POST /api/v1/templates/tpl-0123456789ab/build",
+      "GET /api/v1/vlans/vlan-1/tailscale",
+      "PUT /api/v1/vlans/vlan-1/tailscale",
+      "DELETE /api/v1/vlans/vlan-1/tailscale",
+      "PATCH /api/v1/volumes/vol-dlp-1",
+    ]) {
+      assert.ok(visited.includes(expected), `expected call ${expected}`);
+    }
+  });
+
+  it("rejects empty, dot-segment, separator, control, and encoded traversal path segments before fetch", async () => {
+    let fetchCalls = 0;
+    const mockFetch: typeof globalThis.fetch = async () => {
+      fetchCalls += 1;
+      return new Response(JSON.stringify({}), { status: 200 });
+    };
+    const client = new Ring0Client({ apiUrl: "https://api.test", apiKey: VALID_KEY, fetch: mockFetch });
+
+    // Valid slugs and identifiers (including dots inside version slugs) pass validation.
+    for (const ok of ["sbx-123", "ubuntu-24.04", "PROD_API_KEY", "my-template@v2"]) {
+      assert.equal(validatePathSegment("id", ok), ok);
+    }
+
+    const badSegments = [
+      "",
+      "   ",
+      ".",
+      "..",
+      " .. ",
+      "../secrets/PROD",
+      "sbx/evil",
+      "sbx\\evil",
+      "sbx\0id",
+      "sbx\nid",
+      "sbx?foo=1",
+      "sbx#frag",
+      "%2e%2e",
+      "sbx%2fevil",
+      "sbx%2Fevil",
+      "sbx%5cevil",
+      "sbx%00evil",
+    ];
+
+    for (const bad of badSegments) {
+      assert.throws(
+        () => validatePathSegment("sandbox_id", bad),
+        (err: unknown) => err instanceof Ring0Error && err.code === "invalid_argument",
+        `expected validatePathSegment to reject ${JSON.stringify(bad)}`,
+      );
+      await assert.rejects(
+        () => client.getSandbox(bad),
+        (err: unknown) => err instanceof Ring0Error && err.code === "invalid_argument",
+        `expected getSandbox to reject ${JSON.stringify(bad)}`,
+      );
+      await assert.rejects(
+        () => client.deleteSecret(bad),
+        (err: unknown) => err instanceof Ring0Error && err.code === "invalid_argument",
+        `expected deleteSecret to reject ${JSON.stringify(bad)}`,
+      );
+      await assert.rejects(
+        () => client.resolveApproval("sbx-1", bad, { approved: true }),
+        (err: unknown) => err instanceof Ring0Error && err.code === "invalid_argument",
+        `expected resolveApproval to reject approvalId=${JSON.stringify(bad)}`,
+      );
+      assert.throws(
+        () => client.previewUrl(bad, 8080),
+        (err: unknown) => err instanceof Ring0Error && err.code === "invalid_argument",
+        `expected previewUrl to reject ${JSON.stringify(bad)}`,
+      );
+    }
+
+    assert.equal(fetchCalls, 0, "rejected path segments must never trigger HTTP requests");
   });
 });
