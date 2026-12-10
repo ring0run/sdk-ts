@@ -360,6 +360,36 @@ export interface UpdateSandboxRequest {
   ttl_action?: TtlAction;
 }
 
+export interface ResizeSandboxRequest {
+  size: SandboxSize;
+}
+
+export interface ResizeSandboxResponse {
+  sandbox: Sandbox;
+  previous_size: SandboxSize;
+  size: SandboxSize;
+  vcpus: number;
+  memory_mib: number;
+  disk_gib: number;
+  resized_live: boolean;
+  restarted: boolean;
+  disk_expanded: boolean;
+  detail: string;
+}
+
+export interface ListSandboxesOptions {
+  /** Filter sandboxes by lifecycle state (creating, running, hibernated, stopped, error). */
+  state?: SandboxState | string;
+  /** Filter sandboxes by compute size tier (micro, small, default, large, xlarge). */
+  size?: SandboxSize | string;
+  /** Filter sandboxes by case-insensitive substring match against sandbox name (max 128 chars). */
+  name?: string;
+  /** Maximum number of matching sandboxes to return (1 to 500). */
+  limit?: number;
+  /** Number of matching sandboxes to skip before returning results. */
+  offset?: number;
+}
+
 export interface RecoverSandboxRequest {
   snapshot_id: string;
   name?: string;
@@ -2660,8 +2690,41 @@ export class Ring0Client {
   }
 
   /** GET /api/v1/sandboxes */
-  async listSandboxes(signal?: AbortSignal): Promise<Sandbox[]> {
-    return this._request<Sandbox[]>("GET", "/sandboxes", { signal, retry: true });
+  async listSandboxes(
+    options?: ListSandboxesOptions,
+    signal?: AbortSignal,
+  ): Promise<Sandbox[]>;
+  async listSandboxes(signal?: AbortSignal): Promise<Sandbox[]>;
+  async listSandboxes(
+    optionsOrSignal?: ListSandboxesOptions | AbortSignal,
+    signal?: AbortSignal,
+  ): Promise<Sandbox[]> {
+    const isSignal =
+      optionsOrSignal !== undefined &&
+      optionsOrSignal !== null &&
+      typeof optionsOrSignal === "object" &&
+      "aborted" in optionsOrSignal &&
+      typeof (optionsOrSignal as AbortSignal).addEventListener === "function";
+    const opts: ListSandboxesOptions | undefined = isSignal
+      ? undefined
+      : (optionsOrSignal as ListSandboxesOptions | undefined);
+    const effectiveSignal: AbortSignal | undefined = isSignal
+      ? (optionsOrSignal as AbortSignal)
+      : signal;
+    const query = opts
+      ? {
+          state: opts.state,
+          size: opts.size,
+          name: opts.name,
+          limit: opts.limit,
+          offset: opts.offset,
+        }
+      : undefined;
+    return this._request<Sandbox[]>("GET", "/sandboxes", {
+      query,
+      signal: effectiveSignal,
+      retry: true,
+    });
   }
 
   /** GET /api/v1/sandboxes/{id} */
@@ -2688,6 +2751,23 @@ export class Ring0Client {
       body: payload,
       signal,
     });
+  }
+
+  /** PATCH /api/v1/sandboxes/{id}/resize */
+  async resizeSandbox(
+    id: string,
+    req: ResizeSandboxRequest,
+    signal?: AbortSignal,
+  ): Promise<ResizeSandboxResponse> {
+    return this._request<ResizeSandboxResponse>(
+      "PATCH",
+      `/sandboxes/${encodePathSegment(id)}/resize`,
+      {
+        body: { size: req.size },
+        signal,
+        timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 120_000) : this.timeoutMs,
+      },
+    );
   }
 
   /** DELETE /api/v1/sandboxes/{id} (204 No Content) */

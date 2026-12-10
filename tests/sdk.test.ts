@@ -12,6 +12,7 @@ import {
   Ring0Error,
   createClient,
   validatePathSegment,
+  type ListSandboxesOptions,
 } from "../src/index.js";
 
 const PNG_HEADER = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
@@ -161,6 +162,23 @@ function startMockApiServer(): Promise<MockApiServer> {
             hard_ttl_secs: bodyJson?.hard_ttl_secs ?? 86400,
           }),
         );
+        return;
+      }
+
+      if (method === "PATCH" && pathname === "/api/v1/sandboxes/sbx-1/resize") {
+        const size = bodyJson?.size ?? "small";
+        sendJson(200, {
+          sandbox: sampleSandbox({ id: "sbx-1", size }),
+          previous_size: "micro",
+          size,
+          vcpus: 2,
+          memory_mib: 4096,
+          disk_gib: 50,
+          resized_live: true,
+          restarted: false,
+          disk_expanded: true,
+          detail: "Resized microVM in place without restart.",
+        });
         return;
       }
 
@@ -999,6 +1017,33 @@ describe("@ring0/sdk Ring0Client", () => {
 
     const list = await client.listSandboxes();
     assert.equal(list.length, 1);
+    assert.equal(mock.requests.at(-1)!.url, "/api/v1/sandboxes");
+
+    const listOpts: ListSandboxesOptions = {
+      state: "running",
+      size: "small",
+      name: "worker",
+      limit: 25,
+      offset: 5,
+    };
+    const filteredList = await client.listSandboxes(listOpts);
+    assert.equal(filteredList.length, 1);
+    const filteredUrl = new URL(mock.requests.at(-1)!.url, "http://127.0.0.1");
+    assert.equal(filteredUrl.pathname, "/api/v1/sandboxes");
+    assert.equal(filteredUrl.searchParams.get("state"), "running");
+    assert.equal(filteredUrl.searchParams.get("size"), "small");
+    assert.equal(filteredUrl.searchParams.get("name"), "worker");
+    assert.equal(filteredUrl.searchParams.get("limit"), "25");
+    assert.equal(filteredUrl.searchParams.get("offset"), "5");
+
+    const partialList = await client.listSandboxes({ state: "hibernated", limit: 10 }, new AbortController().signal);
+    assert.equal(partialList.length, 1);
+    const partialUrl = new URL(mock.requests.at(-1)!.url, "http://127.0.0.1");
+    assert.equal(partialUrl.searchParams.get("state"), "hibernated");
+    assert.equal(partialUrl.searchParams.get("limit"), "10");
+    assert.equal(partialUrl.searchParams.has("size"), false);
+    assert.equal(partialUrl.searchParams.has("name"), false);
+    assert.equal(partialUrl.searchParams.has("offset"), false);
 
     const one = await client.getSandbox("sbx-1");
     assert.equal(one.id, "sbx-1");
@@ -1196,6 +1241,21 @@ describe("@ring0/sdk Ring0Client", () => {
     });
     assert.equal(patched.name, "renamed-box");
     assert.equal(patched.idle_hibernate_secs, 900);
+
+    const resized = await client.resizeSandbox("sbx-1", { size: "small" });
+    assert.equal(resized.previous_size, "micro");
+    assert.equal(resized.size, "small");
+    assert.equal(resized.vcpus, 2);
+    assert.equal(resized.memory_mib, 4096);
+    assert.equal(resized.disk_gib, 50);
+    assert.equal(resized.resized_live, true);
+    assert.equal(resized.restarted, false);
+    assert.equal(resized.disk_expanded, true);
+    assert.equal(resized.detail, "Resized microVM in place without restart.");
+    assert.equal(resized.sandbox.size, "small");
+    assert.equal(mock.requests.at(-1)!.method, "PATCH");
+    assert.equal(mock.requests.at(-1)!.url, "/api/v1/sandboxes/sbx-1/resize");
+    assert.deepEqual(mock.requests.at(-1)!.bodyJson, { size: "small" });
 
     const createdSecret = await client.createSecret({
       name: "ANTHROPIC_API_KEY",
@@ -2180,8 +2240,8 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
       }
       assert.equal(
         catalog.tools.length,
-        157,
-        `expected 157 canonical MCP tools in contracts/mcp/tools.json, got ${catalog.tools.length}`,
+        158,
+        `expected 158 canonical MCP tools in contracts/mcp/tools.json, got ${catalog.tools.length}`,
       );
       assert.deepEqual(
         missing,
