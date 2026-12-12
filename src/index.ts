@@ -103,6 +103,42 @@ export interface SshProxyRule {
   approval_webhook_url?: string;
 }
 
+export interface RedisProxyRule {
+  id?: string;
+  host_alias?: string;
+  listen_port?: number;
+  upstream_host: string;
+  upstream_port?: number;
+  upstream_username?: string;
+  upstream_password?: string;
+  upstream_tls?: boolean;
+  upstream_db?: number;
+  dummy_password?: string;
+  mode?: "read_only" | "approve_writes" | "approve_destructive" | string;
+  allow_key_prefixes?: string[];
+  approval_timeout_secs?: number;
+  approval_hibernate_after_secs?: number;
+  approval_webhook_url?: string;
+}
+
+export interface MySqlProxyRule {
+  id?: string;
+  host_alias?: string;
+  listen_port?: number;
+  upstream_host: string;
+  upstream_port?: number;
+  upstream_database?: string;
+  upstream_user: string;
+  upstream_password: string;
+  upstream_tls?: boolean;
+  dummy_user?: string;
+  dummy_password?: string;
+  mode?: "read_only" | "approve_writes" | "approve_destructive" | string;
+  approval_timeout_secs?: number;
+  approval_hibernate_after_secs?: number;
+  approval_webhook_url?: string;
+}
+
 export interface DoomLoopGuard {
   enabled?: boolean;
   max_spend_usd?: number;
@@ -211,6 +247,8 @@ export interface NetworkPolicy {
   git_rules?: GitPushRule[];
   postgres_rules?: PostgresProxyRule[];
   ssh_rules?: SshProxyRule[];
+  redis_rules?: RedisProxyRule[];
+  mysql_rules?: MySqlProxyRule[];
   budget_group_id?: string | null;
   learn_window_secs?: number | null;
   learn_started_unix?: number | null;

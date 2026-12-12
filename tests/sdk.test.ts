@@ -1972,6 +1972,44 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
             approval_webhook_url: "",
           },
         ],
+        redis_rules: [
+          {
+            id: "redis-staging",
+            host_alias: "redis.internal",
+            listen_port: 6379,
+            upstream_host: "redis.staging.example.com",
+            upstream_port: 6379,
+            upstream_username: "agent_ro",
+            upstream_password: "secret:STAGING_REDIS_PASS",
+            upstream_tls: true,
+            upstream_db: 2,
+            dummy_password: "dummy_redis_pw",
+            mode: "approve_writes",
+            allow_key_prefixes: ["agent:", "cache:"],
+            approval_timeout_secs: 300,
+            approval_hibernate_after_secs: 60,
+            approval_webhook_url: "",
+          },
+        ],
+        mysql_rules: [
+          {
+            id: "mysql-staging",
+            host_alias: "mysql.internal",
+            listen_port: 3306,
+            upstream_host: "mysql.staging.example.com",
+            upstream_port: 3306,
+            upstream_database: "staging_app",
+            upstream_user: "app_svc",
+            upstream_password: "secret:STAGING_MYSQL_PASS",
+            upstream_tls: true,
+            dummy_user: "agent",
+            dummy_password: "dummy_mysql_pw",
+            mode: "approve_destructive",
+            approval_timeout_secs: 300,
+            approval_hibernate_after_secs: 60,
+            approval_webhook_url: "",
+          },
+        ],
         budget_group_id: "bg-1",
       },
     });
@@ -1979,6 +2017,8 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
     assert.equal((calls.at(-1)?.body?.volumes as unknown[])?.length, 1);
     const sentPolicy = calls.at(-1)?.body?.network_policy as {
       ssh_rules?: Array<Record<string, unknown>>;
+      redis_rules?: Array<Record<string, unknown>>;
+      mysql_rules?: Array<Record<string, unknown>>;
       credentials?: Array<Record<string, unknown>>;
       approvals?: Array<Record<string, unknown>>;
     };
@@ -2000,6 +2040,36 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
     assert.equal(sentPolicy?.ssh_rules?.[0]?.require_approval_on_unknown_cmd, false);
     assert.equal(sentPolicy?.ssh_rules?.[0]?.approval_timeout_secs, 300);
     assert.equal(sentPolicy?.ssh_rules?.[0]?.approval_hibernate_after_secs, 60);
+    assert.equal(sentPolicy?.redis_rules?.length, 1);
+    assert.equal(sentPolicy?.redis_rules?.[0]?.id, "redis-staging");
+    assert.equal(sentPolicy?.redis_rules?.[0]?.host_alias, "redis.internal");
+    assert.equal(sentPolicy?.redis_rules?.[0]?.listen_port, 6379);
+    assert.equal(sentPolicy?.redis_rules?.[0]?.upstream_host, "redis.staging.example.com");
+    assert.equal(sentPolicy?.redis_rules?.[0]?.upstream_port, 6379);
+    assert.equal(sentPolicy?.redis_rules?.[0]?.upstream_username, "agent_ro");
+    assert.equal(sentPolicy?.redis_rules?.[0]?.upstream_password, "secret:STAGING_REDIS_PASS");
+    assert.equal(sentPolicy?.redis_rules?.[0]?.upstream_tls, true);
+    assert.equal(sentPolicy?.redis_rules?.[0]?.upstream_db, 2);
+    assert.equal(sentPolicy?.redis_rules?.[0]?.dummy_password, "dummy_redis_pw");
+    assert.equal(sentPolicy?.redis_rules?.[0]?.mode, "approve_writes");
+    assert.deepEqual(sentPolicy?.redis_rules?.[0]?.allow_key_prefixes, ["agent:", "cache:"]);
+    assert.equal(sentPolicy?.redis_rules?.[0]?.approval_timeout_secs, 300);
+    assert.equal(sentPolicy?.redis_rules?.[0]?.approval_hibernate_after_secs, 60);
+    assert.equal(sentPolicy?.mysql_rules?.length, 1);
+    assert.equal(sentPolicy?.mysql_rules?.[0]?.id, "mysql-staging");
+    assert.equal(sentPolicy?.mysql_rules?.[0]?.host_alias, "mysql.internal");
+    assert.equal(sentPolicy?.mysql_rules?.[0]?.listen_port, 3306);
+    assert.equal(sentPolicy?.mysql_rules?.[0]?.upstream_host, "mysql.staging.example.com");
+    assert.equal(sentPolicy?.mysql_rules?.[0]?.upstream_port, 3306);
+    assert.equal(sentPolicy?.mysql_rules?.[0]?.upstream_database, "staging_app");
+    assert.equal(sentPolicy?.mysql_rules?.[0]?.upstream_user, "app_svc");
+    assert.equal(sentPolicy?.mysql_rules?.[0]?.upstream_password, "secret:STAGING_MYSQL_PASS");
+    assert.equal(sentPolicy?.mysql_rules?.[0]?.upstream_tls, true);
+    assert.equal(sentPolicy?.mysql_rules?.[0]?.dummy_user, "agent");
+    assert.equal(sentPolicy?.mysql_rules?.[0]?.dummy_password, "dummy_mysql_pw");
+    assert.equal(sentPolicy?.mysql_rules?.[0]?.mode, "approve_destructive");
+    assert.equal(sentPolicy?.mysql_rules?.[0]?.approval_timeout_secs, 300);
+    assert.equal(sentPolicy?.mysql_rules?.[0]?.approval_hibernate_after_secs, 60);
     assert.equal(sentPolicy?.credentials?.[0]?.path_prefix, "/acme.billing.v1.BillingService/");
     assert.equal(sentPolicy?.approvals?.[1]?.path_prefix, "/acme.billing.v1.BillingService/CreateCharge");
 
