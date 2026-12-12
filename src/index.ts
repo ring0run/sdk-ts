@@ -82,6 +82,27 @@ export interface PostgresProxyRule {
   approval_webhook_url?: string;
 }
 
+export interface SshProxyRule {
+  id?: string;
+  host_alias?: string;
+  listen_port?: number;
+  upstream_host: string;
+  upstream_port?: number;
+  upstream_user?: string;
+  credential_value?: string;
+  dummy_user?: string;
+  upstream_host_key_sha256?: string;
+  allow_commands?: string[];
+  allow_ref_prefixes?: string[];
+  protected_refs?: string[];
+  require_approval_on_protected?: boolean;
+  require_approval_on_delete?: boolean;
+  require_approval_on_unknown_cmd?: boolean;
+  approval_timeout_secs?: number;
+  approval_hibernate_after_secs?: number;
+  approval_webhook_url?: string;
+}
+
 export interface DoomLoopGuard {
   enabled?: boolean;
   max_spend_usd?: number;
@@ -189,6 +210,7 @@ export interface NetworkPolicy {
   approvals?: ApprovalRule[];
   git_rules?: GitPushRule[];
   postgres_rules?: PostgresProxyRule[];
+  ssh_rules?: SshProxyRule[];
   budget_group_id?: string | null;
   learn_window_secs?: number | null;
   learn_started_unix?: number | null;

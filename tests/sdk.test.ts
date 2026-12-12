@@ -1900,15 +1900,45 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
 
     const client = new Ring0Client({ apiUrl: "https://api.test", apiKey: VALID_KEY, fetch: mockFetch });
 
-    // Create sandbox with CoW volumes, VLAN, hibernate-on-approval-hold, and wire rules
+    // Create sandbox with CoW volumes, VLAN, hibernate-on-approval-hold, wire rules (Git/Postgres/SSH), and gRPC rules
     const sbx = await client.createSandbox({
       name: "agent-1",
       vlan: "staging",
       volumes: [{ volume: "monorepo", revision: "v1", mount_path: "/workspace" }],
       network_policy: {
         outbound: "allow",
-        allow_domains: ["github.com"],
-        approvals: [{ id: "deploy", domain: "api.prod.example", hibernate_after_secs: 60 }],
+        allow_domains: ["github.com", "grpc.billing.example.com"],
+        credentials: [
+          {
+            domain: "grpc.billing.example.com",
+            methods: ["POST"],
+            path_prefix: "/acme.billing.v1.BillingService/",
+            header_name: "authorization",
+            placeholder: "Bearer placeholder_billing",
+            secret_ref: "secret:BILLING_GRPC_TOKEN",
+          },
+        ],
+        budgets: [
+          {
+            id: "grpc-billing-cap",
+            domain: "grpc.billing.example.com",
+            methods: ["POST"],
+            path_prefix: "/acme.billing.v1.BillingService/CreateCharge",
+            max_requests: 20,
+            window_secs: 3600,
+          },
+        ],
+        approvals: [
+          { id: "deploy", domain: "api.prod.example", hibernate_after_secs: 60 },
+          {
+            id: "grpc-charge",
+            domain: "grpc.billing.example.com",
+            methods: ["POST"],
+            path_prefix: "/acme.billing.v1.BillingService/CreateCharge",
+            timeout_secs: 300,
+            hibernate_after_secs: 60,
+          },
+        ],
         git_rules: [{ domain: "github.com", protected_refs: ["refs/heads/main"] }],
         postgres_rules: [
           {
@@ -1920,11 +1950,58 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
             mode: "approve_writes",
           },
         ],
+        ssh_rules: [
+          {
+            id: "ssh-github",
+            host_alias: "ssh.internal",
+            listen_port: 22,
+            upstream_host: "github.com",
+            upstream_port: 22,
+            upstream_user: "git",
+            credential_value: "secret:GITHUB_DEPLOY_KEY",
+            dummy_user: "git",
+            upstream_host_key_sha256: "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+            allow_commands: [],
+            allow_ref_prefixes: ["refs/heads/feat/"],
+            protected_refs: ["refs/heads/main", "refs/heads/master"],
+            require_approval_on_protected: true,
+            require_approval_on_delete: true,
+            require_approval_on_unknown_cmd: false,
+            approval_timeout_secs: 300,
+            approval_hibernate_after_secs: 60,
+            approval_webhook_url: "",
+          },
+        ],
         budget_group_id: "bg-1",
       },
     });
     assert.equal(sbx.attached_volumes?.[0]?.volume_slug, "monorepo");
     assert.equal((calls.at(-1)?.body?.volumes as unknown[])?.length, 1);
+    const sentPolicy = calls.at(-1)?.body?.network_policy as {
+      ssh_rules?: Array<Record<string, unknown>>;
+      credentials?: Array<Record<string, unknown>>;
+      approvals?: Array<Record<string, unknown>>;
+    };
+    assert.equal(sentPolicy?.ssh_rules?.length, 1);
+    assert.equal(sentPolicy?.ssh_rules?.[0]?.id, "ssh-github");
+    assert.equal(sentPolicy?.ssh_rules?.[0]?.host_alias, "ssh.internal");
+    assert.equal(sentPolicy?.ssh_rules?.[0]?.listen_port, 22);
+    assert.equal(sentPolicy?.ssh_rules?.[0]?.upstream_host, "github.com");
+    assert.equal(sentPolicy?.ssh_rules?.[0]?.upstream_user, "git");
+    assert.equal(sentPolicy?.ssh_rules?.[0]?.credential_value, "secret:GITHUB_DEPLOY_KEY");
+    assert.equal(
+      sentPolicy?.ssh_rules?.[0]?.upstream_host_key_sha256,
+      "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+    );
+    assert.deepEqual(sentPolicy?.ssh_rules?.[0]?.allow_ref_prefixes, ["refs/heads/feat/"]);
+    assert.deepEqual(sentPolicy?.ssh_rules?.[0]?.protected_refs, ["refs/heads/main", "refs/heads/master"]);
+    assert.equal(sentPolicy?.ssh_rules?.[0]?.require_approval_on_protected, true);
+    assert.equal(sentPolicy?.ssh_rules?.[0]?.require_approval_on_delete, true);
+    assert.equal(sentPolicy?.ssh_rules?.[0]?.require_approval_on_unknown_cmd, false);
+    assert.equal(sentPolicy?.ssh_rules?.[0]?.approval_timeout_secs, 300);
+    assert.equal(sentPolicy?.ssh_rules?.[0]?.approval_hibernate_after_secs, 60);
+    assert.equal(sentPolicy?.credentials?.[0]?.path_prefix, "/acme.billing.v1.BillingService/");
+    assert.equal(sentPolicy?.approvals?.[1]?.path_prefix, "/acme.billing.v1.BillingService/CreateCharge");
 
     // Hibernate-on-approval-hold resolution metadata
     const resolved = await client.resolveApproval("sbx-1", "apr-1", { approved: true });
