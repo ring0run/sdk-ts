@@ -2010,6 +2010,46 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
             approval_webhook_url: "",
           },
         ],
+        mongo_rules: [
+          {
+            id: "mongo-staging",
+            host_alias: "mongo.internal",
+            listen_port: 27017,
+            upstream_host: "mongo.staging.example.com",
+            upstream_port: 27017,
+            upstream_database: "staging_app",
+            auth_source: "admin",
+            upstream_user: "app_svc",
+            upstream_password: "secret:STAGING_MONGO_PASS",
+            upstream_tls: true,
+            dummy_user: "agent",
+            dummy_password: "dummy_mongo_pw",
+            mode: "approve_writes",
+            approval_timeout_secs: 300,
+            approval_hibernate_after_secs: 60,
+            approval_webhook_url: "",
+          },
+        ],
+        kafka_rules: [
+          {
+            id: "kafka-staging",
+            host_alias: "kafka.internal",
+            listen_port: 9092,
+            upstream_host: "kafka.staging.example.com",
+            upstream_port: 9092,
+            sasl_mechanism: "SCRAM-SHA-256",
+            sasl_username: "kafka_svc",
+            sasl_password: "secret:STAGING_KAFKA_PASS",
+            upstream_tls: true,
+            dummy_username: "agent",
+            dummy_password: "dummy_kafka_pw",
+            mode: "approve_destructive",
+            allow_topics: ["events.staging", "agent-tasks"],
+            approval_timeout_secs: 300,
+            approval_hibernate_after_secs: 60,
+            approval_webhook_url: "",
+          },
+        ],
         budget_group_id: "bg-1",
       },
     });
@@ -2019,6 +2059,8 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
       ssh_rules?: Array<Record<string, unknown>>;
       redis_rules?: Array<Record<string, unknown>>;
       mysql_rules?: Array<Record<string, unknown>>;
+      mongo_rules?: Array<Record<string, unknown>>;
+      kafka_rules?: Array<Record<string, unknown>>;
       credentials?: Array<Record<string, unknown>>;
       approvals?: Array<Record<string, unknown>>;
     };
@@ -2070,6 +2112,38 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
     assert.equal(sentPolicy?.mysql_rules?.[0]?.mode, "approve_destructive");
     assert.equal(sentPolicy?.mysql_rules?.[0]?.approval_timeout_secs, 300);
     assert.equal(sentPolicy?.mysql_rules?.[0]?.approval_hibernate_after_secs, 60);
+    assert.equal(sentPolicy?.mongo_rules?.length, 1);
+    assert.equal(sentPolicy?.mongo_rules?.[0]?.id, "mongo-staging");
+    assert.equal(sentPolicy?.mongo_rules?.[0]?.host_alias, "mongo.internal");
+    assert.equal(sentPolicy?.mongo_rules?.[0]?.listen_port, 27017);
+    assert.equal(sentPolicy?.mongo_rules?.[0]?.upstream_host, "mongo.staging.example.com");
+    assert.equal(sentPolicy?.mongo_rules?.[0]?.upstream_port, 27017);
+    assert.equal(sentPolicy?.mongo_rules?.[0]?.upstream_database, "staging_app");
+    assert.equal(sentPolicy?.mongo_rules?.[0]?.auth_source, "admin");
+    assert.equal(sentPolicy?.mongo_rules?.[0]?.upstream_user, "app_svc");
+    assert.equal(sentPolicy?.mongo_rules?.[0]?.upstream_password, "secret:STAGING_MONGO_PASS");
+    assert.equal(sentPolicy?.mongo_rules?.[0]?.upstream_tls, true);
+    assert.equal(sentPolicy?.mongo_rules?.[0]?.dummy_user, "agent");
+    assert.equal(sentPolicy?.mongo_rules?.[0]?.dummy_password, "dummy_mongo_pw");
+    assert.equal(sentPolicy?.mongo_rules?.[0]?.mode, "approve_writes");
+    assert.equal(sentPolicy?.mongo_rules?.[0]?.approval_timeout_secs, 300);
+    assert.equal(sentPolicy?.mongo_rules?.[0]?.approval_hibernate_after_secs, 60);
+    assert.equal(sentPolicy?.kafka_rules?.length, 1);
+    assert.equal(sentPolicy?.kafka_rules?.[0]?.id, "kafka-staging");
+    assert.equal(sentPolicy?.kafka_rules?.[0]?.host_alias, "kafka.internal");
+    assert.equal(sentPolicy?.kafka_rules?.[0]?.listen_port, 9092);
+    assert.equal(sentPolicy?.kafka_rules?.[0]?.upstream_host, "kafka.staging.example.com");
+    assert.equal(sentPolicy?.kafka_rules?.[0]?.upstream_port, 9092);
+    assert.equal(sentPolicy?.kafka_rules?.[0]?.sasl_mechanism, "SCRAM-SHA-256");
+    assert.equal(sentPolicy?.kafka_rules?.[0]?.sasl_username, "kafka_svc");
+    assert.equal(sentPolicy?.kafka_rules?.[0]?.sasl_password, "secret:STAGING_KAFKA_PASS");
+    assert.equal(sentPolicy?.kafka_rules?.[0]?.upstream_tls, true);
+    assert.equal(sentPolicy?.kafka_rules?.[0]?.dummy_username, "agent");
+    assert.equal(sentPolicy?.kafka_rules?.[0]?.dummy_password, "dummy_kafka_pw");
+    assert.equal(sentPolicy?.kafka_rules?.[0]?.mode, "approve_destructive");
+    assert.deepEqual(sentPolicy?.kafka_rules?.[0]?.allow_topics, ["events.staging", "agent-tasks"]);
+    assert.equal(sentPolicy?.kafka_rules?.[0]?.approval_timeout_secs, 300);
+    assert.equal(sentPolicy?.kafka_rules?.[0]?.approval_hibernate_after_secs, 60);
     assert.equal(sentPolicy?.credentials?.[0]?.path_prefix, "/acme.billing.v1.BillingService/");
     assert.equal(sentPolicy?.approvals?.[1]?.path_prefix, "/acme.billing.v1.BillingService/CreateCharge");
 

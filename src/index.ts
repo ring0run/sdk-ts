@@ -139,6 +139,44 @@ export interface MySqlProxyRule {
   approval_webhook_url?: string;
 }
 
+export interface MongoProxyRule {
+  id?: string;
+  host_alias?: string;
+  listen_port?: number;
+  upstream_host: string;
+  upstream_port?: number;
+  upstream_database?: string;
+  auth_source?: string;
+  upstream_user: string;
+  upstream_password: string;
+  upstream_tls?: boolean;
+  dummy_user?: string;
+  dummy_password?: string;
+  mode?: "read_only" | "approve_writes" | "approve_destructive" | string;
+  approval_timeout_secs?: number;
+  approval_hibernate_after_secs?: number;
+  approval_webhook_url?: string;
+}
+
+export interface KafkaProxyRule {
+  id?: string;
+  host_alias?: string;
+  listen_port?: number;
+  upstream_host: string;
+  upstream_port?: number;
+  sasl_mechanism?: "PLAIN" | "SCRAM-SHA-256" | "SCRAM-SHA-512" | "NONE" | string;
+  sasl_username?: string;
+  sasl_password?: string;
+  upstream_tls?: boolean;
+  dummy_username?: string;
+  dummy_password?: string;
+  mode?: "read_only" | "approve_writes" | "approve_destructive" | string;
+  allow_topics?: string[];
+  approval_timeout_secs?: number;
+  approval_hibernate_after_secs?: number;
+  approval_webhook_url?: string;
+}
+
 export interface DoomLoopGuard {
   enabled?: boolean;
   max_spend_usd?: number;
@@ -249,6 +287,8 @@ export interface NetworkPolicy {
   ssh_rules?: SshProxyRule[];
   redis_rules?: RedisProxyRule[];
   mysql_rules?: MySqlProxyRule[];
+  mongo_rules?: MongoProxyRule[];
+  kafka_rules?: KafkaProxyRule[];
   budget_group_id?: string | null;
   learn_window_secs?: number | null;
   learn_started_unix?: number | null;
