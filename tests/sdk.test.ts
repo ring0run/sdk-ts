@@ -1471,7 +1471,7 @@ describe("@ring0/sdk response types match live API payloads", () => {
     };
   }
 
-  it("getConsoleOverview exposes the counts and nullable free-tier limit the API returns", async () => {
+  it("getConsoleOverview exposes the counts and nullable plan limit the API returns", async () => {
     const client = new Ring0Client({
       apiUrl: "https://api.test",
       apiKey: VALID_KEY,
@@ -2251,39 +2251,43 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
       if (u.pathname === "/api/v1/orgs") return method === "GET" ? json({ active_org_id: "o-1", orgs: [] }) : json({ org: { id: "o-2", slug: "team", name: "Team", role: "owner", is_primary: false, is_active: false, plan_tier: "pro", auto_attach_default_vlan: true, running_sandboxes: 0, total_sandboxes: 0, current_burn_rate_usd_per_hr: 0 } }, 201);
       if (u.pathname === "/api/v1/orgs/o-2") return method === "PATCH" ? json({ org: { id: "o-2", slug: "team", name: "Team 2", role: "owner", is_primary: false, is_active: false, plan_tier: "pro", auto_attach_default_vlan: false, running_sandboxes: 0, total_sandboxes: 0, current_burn_rate_usd_per_hr: 0 } }) : json({ deleted: true, org_id: "o-2", active_org_id: "o-1" });
       if (u.pathname === "/api/v1/orgs/active") return json({ active_org_id: "o-2", org: null, orgs: [] });
+      if (u.pathname === "/api/v1/demo" && method === "POST") {
+        assert.deepEqual(JSON.parse(String(init?.body)), { action: "info" });
+        return json({ console_url: "https://ring0.run/console", max_seconds: 900, idle_seconds: 300, interval_seconds: 86400 });
+      }
       if (u.pathname === "/api/v1/billing/plans") {
         return json({
-          current_plan: "free",
+          current_plan: "indie",
           plans: [
             {
-              id: "free",
-              name: "Free",
-              monthly_price_usd: 0,
-              included_credits_usd: 5,
-              credits_recurring: false,
-              max_concurrent_sandboxes: 3,
-              max_stored_sandboxes: 5,
-              max_active_vcpus: 4,
-              max_active_ram_mib: 8192,
-              max_size: "default",
+              id: "indie",
+              name: "Indie",
+              monthly_price_usd: 20,
+              included_credits_usd: 20,
+              credits_recurring: true,
+              max_concurrent_sandboxes: 16,
+              max_stored_sandboxes: 50,
+              max_active_vcpus: 16,
+              max_active_ram_mib: 32768,
+              max_size: "large",
               allow_xlarge: false,
-              allowed_sizes: ["micro", "small", "default"],
-              max_manual_snapshots: 3,
-              max_snapshot_storage_mib: 15360,
-              max_volumes: 1,
-              max_volume_size_gib: 10,
-              max_volume_total_gib: 10,
-              max_rewind_checkpoints: 4,
-              max_forensic_storage_mib: 10240,
-              max_debug_artifacts: 2,
-              max_debug_artifact_ttl_hours: 24,
-              max_vcr_cassettes: 25,
-              max_vcr_storage_mib: 250,
-              max_custom_templates: 2,
-              max_custom_warm_pool_vms: 0,
-              max_sleeping_storage_mib: 25600,
-              audit_retention_days: 7,
-              idle_cleanup_days: 14,
+              allowed_sizes: ["micro", "small", "default", "large"],
+              max_manual_snapshots: 15,
+              max_snapshot_storage_mib: 61440,
+              max_volumes: 3,
+              max_volume_size_gib: 60,
+              max_volume_total_gib: 60,
+              max_rewind_checkpoints: 16,
+              max_forensic_storage_mib: 51200,
+              max_debug_artifacts: 10,
+              max_debug_artifact_ttl_hours: 72,
+              max_vcr_cassettes: 250,
+              max_vcr_storage_mib: 2048,
+              max_custom_templates: 10,
+              max_custom_warm_pool_vms: 1,
+              max_sleeping_storage_mib: 512000,
+              audit_retention_days: 30,
+              idle_cleanup_days: null,
               shared_slack_support: false,
             },
           ],
@@ -2293,18 +2297,19 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
     };
 
     const client = new Ring0Client({ apiUrl: "https://api.test", apiKey: VALID_KEY, fetch: mockFetch });
+    assert.equal((await client.getDemoInfo()).max_seconds, 900);
     const plans = await client.getBillingPlans();
-    assert.equal(plans.current_plan, "free");
-    assert.equal(plans.plans[0].included_credits_usd, 5);
-    assert.equal(plans.plans[0].max_stored_sandboxes, 5);
-    assert.equal(plans.plans[0].max_active_vcpus, 4);
-    assert.equal(plans.plans[0].max_volume_total_gib, 10);
-    assert.equal(plans.plans[0].max_forensic_storage_mib, 10240);
-    assert.equal(plans.plans[0].max_debug_artifacts, 2);
-    assert.equal(plans.plans[0].max_vcr_cassettes, 25);
-    assert.equal(plans.plans[0].max_custom_templates, 2);
-    assert.equal(plans.plans[0].max_custom_warm_pool_vms, 0);
-    assert.equal(plans.plans[0].max_sleeping_storage_mib, 25600);
+    assert.equal(plans.current_plan, "indie");
+    assert.equal(plans.plans[0].included_credits_usd, 20);
+    assert.equal(plans.plans[0].max_stored_sandboxes, 50);
+    assert.equal(plans.plans[0].max_active_vcpus, 16);
+    assert.equal(plans.plans[0].max_volume_total_gib, 60);
+    assert.equal(plans.plans[0].max_forensic_storage_mib, 51200);
+    assert.equal(plans.plans[0].max_debug_artifacts, 10);
+    assert.equal(plans.plans[0].max_vcr_cassettes, 250);
+    assert.equal(plans.plans[0].max_custom_templates, 10);
+    assert.equal(plans.plans[0].max_custom_warm_pool_vms, 1);
+    assert.equal(plans.plans[0].max_sleeping_storage_mib, 512000);
     assert.equal(plans.plans[0].shared_slack_support, false);
     await client.getNetworkPolicyObservations("sbx-1");
     await client.lockNetworkPolicy("sbx-1", { include_domains: ["api.github.com"] });
@@ -2461,8 +2466,8 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
       }
       assert.equal(
         catalog.tools.length,
-        158,
-        `expected 158 canonical MCP tools in contracts/mcp/tools.json, got ${catalog.tools.length}`,
+        159,
+        `expected 159 canonical MCP tools in contracts/mcp/tools.json, got ${catalog.tools.length}`,
       );
       assert.deepEqual(
         missing,

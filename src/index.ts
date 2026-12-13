@@ -926,10 +926,19 @@ export interface LedgerEntry {
   reason: string;
 }
 
-export type PlanTier = "free" | "indie" | "pro" | "scale";
+export type SubscriptionPlan = "indie" | "pro" | "scale";
+/** The legacy value "free" identifies accounts without a subscription. */
+export type PlanTier = "free" | SubscriptionPlan;
+
+export interface DemoInfo {
+  console_url: string;
+  max_seconds: number;
+  idle_seconds: number;
+  interval_seconds: number;
+}
 
 export interface PlanView {
-  id: PlanTier;
+  id: SubscriptionPlan;
   name: string;
   monthly_price_usd: number;
   included_credits_usd: number;
@@ -1011,6 +1020,7 @@ export interface NodeInfo {
   zfs_free_gib: number;
   running_sandboxes: number;
   hibernated_sandboxes: number;
+  demo_running_sandboxes?: number;
   warm_pool_ready?: number;
   grpc_endpoint: string;
 }
@@ -2185,7 +2195,7 @@ export interface AuthMeResponse {
 }
 
 export interface BillingCheckoutRequest {
-  plan?: PlanTier;
+  plan?: SubscriptionPlan;
   topup_usd?: number;
   success_url?: string;
   cancel_url?: string;
@@ -2733,6 +2743,11 @@ export class Ring0Client {
   /** GET /api/v1/console/overview */
   async getConsoleOverview(): Promise<ConsoleOverview> {
     return this._request<ConsoleOverview>("GET", "/console/overview");
+  }
+
+  /** POST /api/v1/demo returns information only. Use the Console to run a demo. */
+  async getDemoInfo(): Promise<DemoInfo> {
+    return this._request<DemoInfo>("POST", "/demo", { body: { action: "info" } });
   }
 
   /** GET /api/v1/billing/plans (unauthenticated) */
