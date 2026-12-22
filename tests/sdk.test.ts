@@ -453,14 +453,14 @@ function startMockApiServer(): Promise<MockApiServer> {
       if (method === "GET" && pathname === "/api/v1/billing/balance") {
         sendJson(200, {
           starting_credits_usd: 20.0,
-          spent_usd: 0.045,
-          settled_spent_usd: 0.045,
+          spent_usd: 0.072,
+          settled_spent_usd: 0.072,
           accrued_unsettled_usd: 0.0,
-          remaining_credits_usd: 19.955,
+          remaining_credits_usd: 19.928,
           running_sandboxes: 1,
           hibernated_sandboxes: 0,
           stopped_sandboxes: 0,
-          current_burn_rate_usd_per_hr: 0.045,
+          current_burn_rate_usd_per_hr: 0.072,
           total_running_secs: 3600,
           per_sandbox: [],
           recent_entries: [],
@@ -491,8 +491,8 @@ function startMockApiServer(): Promise<MockApiServer> {
           org: { id: "org_default", slug: "org_default", name: "Default Organization", plan: "indie" },
           counts: { sandboxes_total: 2, running: 1, hibernated: 1, stopped: 0, secrets: 1, ssh_keys: 1 },
           billing: {
-            credits_remaining_usd: 19.955,
-            current_burn_rate_usd_per_hr: 0.045,
+            credits_remaining_usd: 19.928,
+            current_burn_rate_usd_per_hr: 0.072,
             free_tier_weekly_used_secs: 0,
             free_tier_weekly_limit_secs: 36000,
           },
@@ -1221,7 +1221,7 @@ describe("@ring0/sdk Ring0Client", () => {
     assert.equal(scheds.length, 1);
 
     const bal = await client.getBalance();
-    assert.equal(bal.remaining_credits_usd, 19.955);
+    assert.equal(bal.remaining_credits_usd, 19.928);
 
     const nodes = await client.listNodes();
     assert.equal(nodes[0]?.node_id, "node-us-east-1");
@@ -1231,7 +1231,7 @@ describe("@ring0/sdk Ring0Client", () => {
     const overview = await client.getConsoleOverview();
     assert.equal(overview.org.id, "org_default");
     assert.equal(overview.counts.secrets, 1);
-    assert.equal(overview.billing.credits_remaining_usd, 19.955);
+    assert.equal(overview.billing.credits_remaining_usd, 19.928);
     assert.equal(overview.recent_audit_logs.length, 1);
 
     const patched = await client.updateSandbox("sbx-1", {
@@ -1325,6 +1325,8 @@ describe("@ring0/sdk Ring0Client", () => {
       runner_group_id: 3,
       runner_version: "2.323.0",
       auto_terminate_on_complete: true,
+      allow_public_repos: false,
+      allow_fork_prs: false,
     });
     assert.equal(created.integration.id, "gha-2");
     assert.equal(created.webhook_secret, "whsec_gha_onetime_secret_123");
@@ -1337,6 +1339,8 @@ describe("@ring0/sdk Ring0Client", () => {
       default_size: "large",
       enable_nested_kvm: true,
       enabled: false,
+      allow_public_repos: true,
+      allow_fork_prs: true,
     });
     assert.equal(updated.integration.enabled, false);
 
@@ -1391,6 +1395,8 @@ describe("@ring0/sdk GitHub Actions integration responses as served by the live 
     runner_group_id: 1,
     runner_version: "2.338.2",
     auto_terminate_on_complete: true,
+    allow_public_repos: false,
+    allow_fork_prs: false,
     enabled: true,
     jobs_dispatched: 0,
     jobs_completed: 0,
@@ -1696,6 +1702,157 @@ describe("@ring0/sdk streaming, retries, and AbortSignal", () => {
     const list = await client.listSandboxes();
     assert.deepEqual(list, []);
     assert.equal(calls, 3);
+  });
+
+  it("defaults to 3 retry attempts, sends ring0-sdk-ts User-Agent, and honors Retry-After on capacity 429s", async () => {
+    let calls = 0;
+    let seenUserAgent = "";
+    const mockFetch: typeof globalThis.fetch = async (_input, init) => {
+      calls += 1;
+      seenUserAgent = String((init?.headers as Record<string, string>)?.["User-Agent"] ?? "");
+      if (calls === 1) {
+        return new Response(
+          JSON.stringify({
+            error: "resource_exhausted",
+            message: "capacity temporarily full",
+            retry_after_secs: 30,
+          }),
+          {
+            status: 429,
+            headers: {
+              "Content-Type": "application/json",
+              "Retry-After": "0.01",
+            },
+          },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          id: "sbx-fork-1",
+          name: "forked",
+          size: "micro",
+          region: "us-east",
+          state: "running",
+          nested_kvm: false,
+          generation: 1,
+          node_id: "node-1",
+          ssh_command: "ring0 ssh sbx-fork-1",
+          preview_base_url: "https://on.ring0.run/s/sbx-fork-1",
+          idle_hibernate_secs: 1800,
+          hard_ttl_secs: 86400,
+          last_state_change_unix: 1,
+          created_at: "2026-12-22T00:00:00Z",
+        }),
+        { status: 201, headers: { "Content-Type": "application/json" } },
+      );
+    };
+    const client = new Ring0Client({
+      apiUrl: "https://api.test",
+      apiKey: VALID_KEY,
+      fetch: mockFetch,
+    });
+    assert.equal(client.retryAttempts, 3);
+    assert.equal(client.maxRetryDelayMs, 60_000);
+    // POST /fork is not idempotent for 502s, but transient 429 with Retry-After is retried safely.
+    const forked = await client.forkSandbox("sbx-1", { name: "forked" });
+    assert.equal(forked.id, "sbx-fork-1");
+    assert.equal(calls, 2);
+    assert.match(seenUserAgent, /^ring0-sdk-ts\//);
+  });
+
+  it("retries 429 with HTTP-date Retry-After and body retry_after_secs, clamping to maxRetryDelayMs", async () => {
+    const delays: number[] = [];
+    const realSetTimeout = globalThis.setTimeout;
+    const origSetTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
+      delays.push(ms ?? 0);
+      return origSetTimeout(fn, 0, ...rest);
+    }) as typeof globalThis.setTimeout;
+
+    try {
+      let calls = 0;
+      const mockFetch: typeof globalThis.fetch = async () => {
+        calls += 1;
+        if (calls === 1) {
+          return new Response(
+            JSON.stringify({ error: "resource_exhausted", message: "busy", retry_after_secs: 30 }),
+            { status: 429, headers: { "Content-Type": "application/json", "Retry-After": "30" } },
+          );
+        }
+        if (calls === 2) {
+          return new Response(
+            JSON.stringify({ error: "resource_exhausted", message: "still busy", retry_after_secs: 120 }),
+            { status: 429, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      };
+      const client = new Ring0Client({
+        apiUrl: "https://api.test",
+        apiKey: VALID_KEY,
+        retryAttempts: 3,
+        maxRetryDelayMs: 60_000,
+        fetch: mockFetch,
+      });
+      const list = await client.listSandboxes();
+      assert.deepEqual(list, []);
+      assert.equal(calls, 3);
+      assert.deepEqual(delays, [30_000, 60_000]);
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+    }
+  });
+
+  it("does NOT retry plan/quota 429s without Retry-After and surfaces retryAfterSecs when exhausted", async () => {
+    let quotaCalls = 0;
+    const quotaClient = new Ring0Client({
+      apiUrl: "https://api.test",
+      apiKey: VALID_KEY,
+      retryAttempts: 3,
+      fetch: async () => {
+        quotaCalls += 1;
+        return new Response(
+          JSON.stringify({ error: "concurrency_limit_exceeded", message: "plan cap reached" }),
+          { status: 429, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    });
+    await assert.rejects(
+      () => quotaClient.createSandbox({ name: "capped" }),
+      (err: unknown) =>
+        err instanceof Ring0Error &&
+        err.status === 429 &&
+        err.code === "concurrency_limit_exceeded" &&
+        err.retryAfterSecs === undefined,
+    );
+    assert.equal(quotaCalls, 1);
+
+    let capCalls = 0;
+    const exhaustedClient = new Ring0Client({
+      apiUrl: "https://api.test",
+      apiKey: VALID_KEY,
+      retryAttempts: 2,
+      maxRetryDelayMs: 5,
+      fetch: async () => {
+        capCalls += 1;
+        return new Response(
+          JSON.stringify({ error: "resource_exhausted", message: "full", retry_after_secs: 30 }),
+          { status: 429, headers: { "Content-Type": "application/json", "Retry-After": "30" } },
+        );
+      },
+    });
+    await assert.rejects(
+      () => exhaustedClient.createSandbox({ name: "full" }),
+      (err: unknown) =>
+        err instanceof Ring0Error &&
+        err.status === 429 &&
+        err.code === "resource_exhausted" &&
+        err.retryAfterSecs === 30,
+    );
+    assert.equal(capCalls, 2);
   });
 
   it("propagates caller AbortSignal cancellation", async () => {
@@ -2251,10 +2408,6 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
       if (u.pathname === "/api/v1/orgs") return method === "GET" ? json({ active_org_id: "o-1", orgs: [] }) : json({ org: { id: "o-2", slug: "team", name: "Team", role: "owner", is_primary: false, is_active: false, plan_tier: "pro", auto_attach_default_vlan: true, running_sandboxes: 0, total_sandboxes: 0, current_burn_rate_usd_per_hr: 0 } }, 201);
       if (u.pathname === "/api/v1/orgs/o-2") return method === "PATCH" ? json({ org: { id: "o-2", slug: "team", name: "Team 2", role: "owner", is_primary: false, is_active: false, plan_tier: "pro", auto_attach_default_vlan: false, running_sandboxes: 0, total_sandboxes: 0, current_burn_rate_usd_per_hr: 0 } }) : json({ deleted: true, org_id: "o-2", active_org_id: "o-1" });
       if (u.pathname === "/api/v1/orgs/active") return json({ active_org_id: "o-2", org: null, orgs: [] });
-      if (u.pathname === "/api/v1/demo" && method === "POST") {
-        assert.deepEqual(JSON.parse(String(init?.body)), { action: "info" });
-        return json({ console_url: "https://ring0.run/console", max_seconds: 900, idle_seconds: 300, interval_seconds: 86400 });
-      }
       if (u.pathname === "/api/v1/billing/plans") {
         return json({
           current_plan: "indie",
@@ -2297,7 +2450,6 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
     };
 
     const client = new Ring0Client({ apiUrl: "https://api.test", apiKey: VALID_KEY, fetch: mockFetch });
-    assert.equal((await client.getDemoInfo()).max_seconds, 900);
     const plans = await client.getBillingPlans();
     assert.equal(plans.current_plan, "indie");
     assert.equal(plans.plans[0].included_credits_usd, 20);
@@ -2466,8 +2618,8 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
       }
       assert.equal(
         catalog.tools.length,
-        159,
-        `expected 159 canonical MCP tools in contracts/mcp/tools.json, got ${catalog.tools.length}`,
+        184,
+        `expected 184 canonical MCP tools in contracts/mcp/tools.json, got ${catalog.tools.length}`,
       );
       assert.deepEqual(
         missing,
@@ -3654,5 +3806,978 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
     }
 
     assert.equal(fetchCalls, 0, "rejected path segments must never trigger HTTP requests");
+  });
+
+  it("supports all 15 Procedures lifecycle, simulation, governance, and invocation endpoints", async () => {
+    const calls: Array<{
+      method: string;
+      url: string;
+      headers: Record<string, string>;
+      body?: Record<string, unknown>;
+    }> = [];
+
+    const sampleCap = {
+      kind: "read",
+      domain: "api.stripe.com",
+      methods: ["GET"],
+      path_prefix: "/v1/charges/",
+      secret_ref: "secret:STRIPE_API_KEY",
+      header_name: "Authorization",
+      header_prefix: "Bearer ",
+      target_name: "stripe",
+      description: "Read Stripe charges",
+    };
+
+    const sampleFixture = {
+      name: "small_refund_ok",
+      kind: "golden",
+      input: { charge_id: "ch_1234", refund_cents: 4500, currency: "usd", reason: "duplicate" },
+      expected_status: "completed",
+      expected_decision: "refunded",
+      http_mocks: [
+        {
+          method: "GET",
+          domain: "api.stripe.com",
+          path_prefix: "/v1/charges/",
+          status_code: 200,
+          body: { id: "ch_1234", amount: 120000, amount_refunded: 20000, currency: "usd", disputed: false },
+          phase: "plan",
+        },
+      ],
+    };
+
+    const samplePolicy = {
+      auto_approve_max: 50000,
+      policy_field: "refund_cents",
+      daily_value_cap: 500000,
+      max_pending_approvals: 25,
+      rate_limit_per_hour: 120,
+      concurrency_limit: 10,
+      concurrency_key: "charge_id",
+      max_phase_duration_secs: 30,
+      approval_timeout_secs: 21600,
+      require_approval_always: false,
+      allowed_caller_key_ids: [],
+    };
+
+    const samplePinnedTest = {
+      id: "ptest_01",
+      name: "reject_disputed",
+      input: { charge_id: "ch_disp", refund_cents: 1000 },
+      expected_status: "rejected",
+      expected_decision: "disputed",
+      simulate_decision: "approve",
+      simulate_drift: false,
+      created_at: 1797379220,
+    };
+
+    const sampleSingleSim = {
+      name: "custom_input",
+      category: "custom",
+      passed: true,
+      status: "completed",
+      plan: { charge_id: "ch_1234", refund_cents: 4500 },
+      output: { decision: "refunded", refund_id: "re_123" },
+      error: null,
+      traces: [{ phase: "plan", method: "GET", domain: "api.stripe.com" }],
+      host_verified_facts: ["GET api.stripe.com/v1/charges/ch_1234 -> 200"],
+      untrusted_claims: [],
+      effects: [{ kind: "write", domain: "api.stripe.com" }],
+      duration_ms: 14,
+    };
+
+    const sampleSimReport = {
+      passed: true,
+      build_ok: true,
+      static_checks_ok: true,
+      static_issues: [],
+      golden_passed: 1,
+      golden_total: 1,
+      adversarial_passed: 12,
+      adversarial_total: 12,
+      approval_branches_passed: 2,
+      approval_branches_total: 2,
+      pinned_passed: 0,
+      pinned_total: 0,
+      observed_capabilities: [sampleCap],
+      untested_capabilities: [],
+      cases: [sampleSingleSim],
+      behavioral_diff: [],
+      simulated_at: 1797379210,
+    };
+
+    const sampleProcedure = {
+      id: "proc_0123456789ab",
+      org_id: "org-1",
+      slug: "issue-refund",
+      name: "Issue Stripe Refund",
+      description: "Validates a Stripe charge and issues a refund with approval above $500.",
+      status: "active",
+      active_revision: 1,
+      latest_revision: 1,
+      policy: samplePolicy,
+      pinned_tests: [],
+      invocation_count: 4,
+      pending_approvals_count: 1,
+      created_at: 1797379200,
+      updated_at: 1797379200,
+    };
+
+    const sampleRevision = {
+      id: "prev_0123456789ab",
+      procedure_id: "proc_0123456789ab",
+      revision: 1,
+      status: "approved",
+      summary: "Initial refund procedure",
+      source_go: "package procedure\n",
+      input_schema: { type: "object" },
+      output_schema: { type: "object" },
+      requested_capabilities: [sampleCap],
+      authorized_capabilities: [sampleCap],
+      fixtures: [sampleFixture],
+      artifact_sha256: "sha256:aaa",
+      manifest_sha256: "sha256:bbb",
+      simulation: sampleSimReport,
+      review_note: null,
+      approved_by: "usr-1",
+      approved_at: 1797379250,
+      created_at: 1797379200,
+      updated_at: 1797379250,
+    };
+
+    const sampleInvocation = {
+      invocation_id: "pinv_0123456789ab",
+      procedure_id: "proc_0123456789ab",
+      procedure_slug: "issue-refund",
+      org_id: "org-1",
+      revision: 1,
+      manifest_sha256: "sha256:bbb",
+      caller_key_id: "key-1",
+      idempotency_key: "ticket-98412-1",
+      input_sha256: "sha256:ccc",
+      input: { charge_id: "ch_1234", refund_cents: 4500 },
+      status: "completed",
+      plan: { charge_id: "ch_1234", refund_cents: 4500 },
+      plan_hash: "sha256:ddd",
+      plan_summary: "Refund $45.00 on ch_1234",
+      policy_fields: { refund_cents: 4500 },
+      approval: null,
+      effects: [{ domain: "api.stripe.com", method: "POST" }],
+      outbox: [],
+      output: { decision: "refunded", refund_id: "re_123" },
+      error_code: null,
+      error_message: null,
+      receipt_id: "rcpt-123",
+      plan_duration_ms: 180,
+      execute_duration_ms: 210,
+      created_at: 1797379300,
+      updated_at: 1797379301,
+      completed_at: 1797379301,
+    };
+
+    const json = (payload: unknown, status = 200) =>
+      new Response(JSON.stringify(payload), {
+        status,
+        headers: { "Content-Type": "application/json" },
+      });
+
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const u = new URL(String(input));
+      const method = init?.method ?? "GET";
+      const pathAndQuery = `${u.pathname}${u.search}`;
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+      const headers: Record<string, string> = {};
+      if (init?.headers && typeof init.headers === "object") {
+        for (const [k, v] of Object.entries(init.headers as Record<string, string>)) {
+          headers[k] = String(v);
+        }
+      }
+      calls.push({ method, url: pathAndQuery, headers, body });
+
+      if (method === "GET" && u.pathname === "/api/v1/procedures") {
+        return json({ procedures: [sampleProcedure] });
+      }
+      if (method === "POST" && u.pathname === "/api/v1/procedures") {
+        return json({ procedure: sampleProcedure, revision: sampleRevision }, 201);
+      }
+      if (method === "GET" && u.pathname === "/api/v1/procedures/issue-refund") {
+        return json({ procedure: sampleProcedure, revisions: [sampleRevision] });
+      }
+      if (method === "POST" && u.pathname === "/api/v1/procedures/proc_0123456789ab/revisions") {
+        return json(
+          { procedure: { ...sampleProcedure, latest_revision: 2 }, revision: { ...sampleRevision, revision: 2 } },
+          201,
+        );
+      }
+      if (method === "POST" && u.pathname === "/api/v1/procedures/proc_0123456789ab/simulate") {
+        return json({ procedure: sampleProcedure, revision: sampleRevision, simulation: sampleSimReport });
+      }
+      if (method === "POST" && u.pathname === "/api/v1/procedures/proc_0123456789ab/submit") {
+        return json({
+          procedure: sampleProcedure,
+          revision: { ...sampleRevision, status: "pending_approval" },
+          review_url: "https://ring0.run/console/procedures/proc_0123456789ab",
+        });
+      }
+      if (method === "POST" && u.pathname === "/api/v1/procedures/proc_0123456789ab/test-input") {
+        return json({ simulation_run: sampleSingleSim });
+      }
+      if (method === "POST" && u.pathname === "/api/v1/procedures/proc_0123456789ab/test-cases") {
+        return json(
+          { procedure: { ...sampleProcedure, pinned_tests: [samplePinnedTest] }, test_case: samplePinnedTest },
+          201,
+        );
+      }
+      if (method === "POST" && u.pathname === "/api/v1/procedures/proc_0123456789ab/approve") {
+        return json({ procedure: sampleProcedure, revision: sampleRevision });
+      }
+      if (method === "PUT" && u.pathname === "/api/v1/procedures/proc_0123456789ab/policy") {
+        return json({
+          procedure: {
+            ...sampleProcedure,
+            status: (body?.status as string) ?? "active",
+            policy: { ...samplePolicy, auto_approve_max: (body?.auto_approve_max as number | null) ?? null },
+          },
+        });
+      }
+      if (method === "POST" && u.pathname === "/api/v1/procedures/issue-refund/invoke") {
+        const refundCents = (body?.input as Record<string, unknown> | undefined)?.refund_cents;
+        if (refundCents === 95000) {
+          return json({ ...sampleInvocation, status: "awaiting_approval", completed_at: null }, 202);
+        }
+        return json(sampleInvocation, 200);
+      }
+      if (method === "GET" && u.pathname === "/api/v1/procedures/issue-refund/invocations") {
+        return json({ invocations: [sampleInvocation] });
+      }
+      if (method === "GET" && u.pathname === "/api/v1/procedures/issue-refund/invocations/pinv_0123456789ab") {
+        return json(sampleInvocation);
+      }
+      if (
+        method === "POST" &&
+        u.pathname === "/api/v1/procedures/issue-refund/invocations/pinv_0123456789ab/decide"
+      ) {
+        return json({ ...sampleInvocation, status: "completed", approval: { decision: body?.decision } });
+      }
+      if (
+        method === "POST" &&
+        u.pathname === "/api/v1/procedures/issue-refund/invocations/pinv_0123456789ab/action"
+      ) {
+        return json({
+          ...sampleInvocation,
+          status: body?.action === "cancel" ? "cancelled" : "completed",
+        });
+      }
+      return json({ error: "not_found", path: pathAndQuery }, 404);
+    };
+
+    const client = new Ring0Client({ apiUrl: "https://api.test", apiKey: VALID_KEY, fetch: mockFetch });
+
+    const listed = await client.listProcedures({ status: "active", limit: 25 });
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].slug, "issue-refund");
+    assert.equal(calls.at(-1)?.url, "/api/v1/procedures?status=active&limit=25");
+
+    const created = await client.createProcedure({
+      slug: "issue-refund",
+      name: "Issue Stripe Refund",
+      description: "Validates a Stripe charge and issues a refund with approval above $500.",
+      source_go: "package procedure\n",
+      input_schema: { type: "object" },
+      output_schema: { type: "object" },
+      requested_capabilities: [sampleCap],
+      fixtures: [sampleFixture],
+      policy: { auto_approve_max: 50000, policy_field: "refund_cents" },
+    });
+    assert.equal(created.procedure.id, "proc_0123456789ab");
+    assert.equal(created.revision.revision, 1);
+
+    const fetched = await client.getProcedure("issue-refund");
+    assert.equal(fetched.procedure.id, "proc_0123456789ab");
+    assert.equal(fetched.revisions.length, 1);
+
+    const revised = await client.createProcedureRevision("proc_0123456789ab", {
+      summary: "Handle partial refunds",
+      source_go: "package procedure\n// rev 2\n",
+      fixtures: [sampleFixture],
+    });
+    assert.equal(revised.revision.revision, 2);
+
+    const sim = await client.simulateProcedure("proc_0123456789ab", {
+      revision: 2,
+      run_adversarial: true,
+    });
+    assert.equal(sim.simulation.passed, true);
+    assert.equal(sim.simulation.adversarial_passed, 12);
+
+    const submitted = await client.submitProcedureForApproval("proc_0123456789ab", { revision: 2 });
+    assert.equal(submitted.revision.status, "pending_approval");
+    assert.ok(submitted.review_url.includes("proc_0123456789ab"));
+
+    const singleRun = await client.testProcedureInput("proc_0123456789ab", {
+      revision: 2,
+      input: { charge_id: "ch_1234", refund_cents: 4500 },
+      simulate_decision: "approve",
+      simulate_drift: false,
+      simulate_outbox_failure: false,
+      fixtures_override: [sampleFixture],
+    });
+    assert.equal(singleRun.passed, true);
+    assert.equal(singleRun.duration_ms, 14);
+
+    const savedCase = await client.saveProcedureTestCase("proc_0123456789ab", {
+      name: "reject_disputed",
+      input: { charge_id: "ch_disp", refund_cents: 1000 },
+      expected_status: "rejected",
+      expected_decision: "disputed",
+      simulate_decision: "approve",
+      simulate_drift: false,
+    });
+    assert.equal(savedCase.test_case.name, "reject_disputed");
+    assert.equal(savedCase.procedure.pinned_tests.length, 1);
+
+    const approved = await client.approveProcedure("proc_0123456789ab", {
+      action: "approve",
+      revision: 2,
+      note: "Looks solid",
+      authorized_capabilities: [sampleCap],
+    });
+    assert.equal(approved.revision.status, "approved");
+
+    const updatedPolicy = await client.updateProcedurePolicy("proc_0123456789ab", {
+      status: "disabled",
+      auto_approve_max: null,
+      require_approval_always: true,
+      allowed_caller_key_ids: ["key-1"],
+    });
+    assert.equal(updatedPolicy.status, "disabled");
+    assert.equal(calls.at(-1)?.body?.auto_approve_max, null);
+
+    const invoked = await client.invokeProcedure("issue-refund", {
+      input: { charge_id: "ch_1234", refund_cents: 4500 },
+      revision: 1,
+      idempotency_key: "ticket-98412-1",
+    });
+    assert.equal(invoked.invocation_id, "pinv_0123456789ab");
+    assert.equal(invoked.status, "completed");
+    assert.equal(calls.at(-1)?.headers["Idempotency-Key"], "ticket-98412-1");
+    assert.equal(calls.at(-1)?.body?.idempotency_key, "ticket-98412-1");
+
+    // 202 awaiting_approval + camelCase idempotencyKey alias
+    const awaiting = await client.invokeProcedure("issue-refund", {
+      input: { charge_id: "ch_1234", refund_cents: 95000 },
+      idempotencyKey: "ticket-98412-2",
+    });
+    assert.equal(awaiting.status, "awaiting_approval");
+    assert.equal(calls.at(-1)?.headers["Idempotency-Key"], "ticket-98412-2");
+    assert.equal(calls.at(-1)?.body?.idempotency_key, "ticket-98412-2");
+
+    const invocations = await client.listProcedureInvocations("issue-refund", {
+      status: "completed",
+      limit: 10,
+    });
+    assert.equal(invocations.length, 1);
+    assert.equal(calls.at(-1)?.url, "/api/v1/procedures/issue-refund/invocations?status=completed&limit=10");
+
+    const inv = await client.getProcedureInvocation("issue-refund", "pinv_0123456789ab");
+    assert.equal(inv.receipt_id, "rcpt-123");
+
+    const decided = await client.decideProcedureApproval("issue-refund", "pinv_0123456789ab", {
+      decision: "approve",
+      note: "Verified ticket",
+    });
+    assert.equal(decided.status, "completed");
+
+    const cancelled = await client.actOnProcedureInvocation("issue-refund", "pinv_0123456789ab", {
+      action: "cancel",
+      note: "Duplicate request",
+    });
+    assert.equal(cancelled.status, "cancelled");
+
+    const visited = calls.map((c) => `${c.method} ${c.url.split("?")[0]}`);
+    for (const expected of [
+      "GET /api/v1/procedures",
+      "POST /api/v1/procedures",
+      "GET /api/v1/procedures/issue-refund",
+      "POST /api/v1/procedures/proc_0123456789ab/revisions",
+      "POST /api/v1/procedures/proc_0123456789ab/simulate",
+      "POST /api/v1/procedures/proc_0123456789ab/submit",
+      "POST /api/v1/procedures/proc_0123456789ab/test-input",
+      "POST /api/v1/procedures/proc_0123456789ab/test-cases",
+      "POST /api/v1/procedures/proc_0123456789ab/approve",
+      "PUT /api/v1/procedures/proc_0123456789ab/policy",
+      "POST /api/v1/procedures/issue-refund/invoke",
+      "GET /api/v1/procedures/issue-refund/invocations",
+      "GET /api/v1/procedures/issue-refund/invocations/pinv_0123456789ab",
+      "POST /api/v1/procedures/issue-refund/invocations/pinv_0123456789ab/decide",
+      "POST /api/v1/procedures/issue-refund/invocations/pinv_0123456789ab/action",
+    ]) {
+      assert.ok(visited.includes(expected), `expected call ${expected}`);
+    }
+
+    // Verify traversal protection on procedure and invocation path segments
+    await assert.rejects(
+      () => client.getProcedure("../secrets"),
+      (err: unknown) => err instanceof Ring0Error && err.code === "invalid_argument",
+    );
+    await assert.rejects(
+      () => client.getProcedureInvocation("issue-refund", "../other"),
+      (err: unknown) => err instanceof Ring0Error && err.code === "invalid_argument",
+    );
+  });
+
+  it("supports all 11 Event-Bound Authority endpoints and authority fields on procedures and receipts", async () => {
+    const calls: Array<{
+      method: string;
+      url: string;
+      headers: Record<string, string>;
+      body?: Record<string, unknown>;
+    }> = [];
+
+    const sampleSource = {
+      id: "asrc_0123456789ab",
+      org_id: "org-1",
+      slug: "stripe-refund-events",
+      name: "Stripe Refund Events",
+      description: "Verifies refund webhooks and mints single-use authority grants.",
+      status: "active",
+      version: 1,
+      ingest_mode: "standard_webhooks",
+      ingest_url: "https://api.ring0.run/api/v1/authority/ingest/tok_abc123",
+      authority_namespace: "stripe-refund-events",
+      allowed_procedures: [{ procedure_id: "proc_0123456789ab", manifest_sha256: "sha256:" + "a".repeat(64) }],
+      event_type_field: "/type",
+      allowed_event_types: ["charge.dispute.closed"],
+      event_id_pointer: "@header:webhook-id",
+      business_operation_id_pointer: "/data/charge_id",
+      facts_schema: [
+        {
+          name: "charge_id",
+          pointer: "/data/charge_id",
+          value_type: "string",
+          required: true,
+          string_format: "id_token",
+          agent_visible: true,
+          guest_visible: true,
+        },
+        {
+          name: "max_refund_cents",
+          pointer: "/data/amount",
+          value_type: "integer",
+          required: true,
+          min_int: 1,
+          max_int: 100000,
+          agent_visible: true,
+          guest_visible: true,
+        },
+      ],
+      default_ttl_secs: 3600,
+      max_mints_per_hour: 500,
+      max_active_grants: 1000,
+      has_signing_secret: true,
+      previous_secret_expires_at: null,
+      signing_secret: "whsec_generated_once_secret_123456",
+      created_at: 1797379200,
+      updated_at: 1797379200,
+    };
+
+    const sampleDelivery = {
+      id: "adlv_0123456789ab",
+      org_id: "org-1",
+      source_id: "asrc_0123456789ab",
+      status: "minted",
+      reason: "ok",
+      event_type: "charge.dispute.closed",
+      grant_id: "agrt_0123456789ab",
+      created_at: 1797379250,
+    };
+
+    const sampleGrant = {
+      id: "agrt_0123456789ab",
+      org_id: "org-1",
+      source_id: "asrc_0123456789ab",
+      source_slug: "stripe-refund-events",
+      source_version: 1,
+      authority_namespace: "stripe-refund-events",
+      external_event_id: "msg_evt_001",
+      business_operation_id: "ch_1234",
+      event_type: "charge.dispute.closed",
+      event_payload_sha256: "sha256:" + "b".repeat(64),
+      facts: { charge_id: "ch_1234", max_refund_cents: 5000 },
+      facts_commitment_sha256: "sha256:" + "c".repeat(64),
+      allowed_procedures: [{ procedure_id: "proc_0123456789ab", manifest_sha256: "sha256:" + "a".repeat(64) }],
+      status: "active",
+      attempt_epoch: 0,
+      reserved_by_invocation_id: null,
+      reservation_expires_at: null,
+      consumed_by_invocation_id: null,
+      operation_sha256: null,
+      dispatch_started_at: null,
+      dispatch_upstream_status: null,
+      dispatch_request_sha256: null,
+      consumed_at: null,
+      revoked_at: null,
+      revoked_by: null,
+      reconciled_at: null,
+      reconciled_by: null,
+      reconcile_note: null,
+      expires_at: 1797382800,
+      created_at: 1797379250,
+      updated_at: 1797379250,
+    };
+
+    const sampleTransition = {
+      id: "atrn_0123456789ab",
+      grant_id: "agrt_0123456789ab",
+      org_id: "org-1",
+      from_status: "none",
+      to_status: "active",
+      attempt_epoch: 0,
+      invocation_id: null,
+      actor: "key-mint-1",
+      reason: "minted",
+      created_at: 1797379250,
+    };
+
+    const sampleAuthorityConfig = {
+      require_grant: true,
+      allowed_source_ids: ["asrc_0123456789ab"],
+      waive_human_approval: true,
+      operation: {
+        connection: "stripe",
+        method: "POST",
+        origin: "https://api.stripe.com",
+        path_template: "/v1/refunds",
+        encoding: "form",
+        fields: {
+          charge: { source: "fact", fact: "charge_id" },
+          amount: { source: "plan", plan_pointer: "/refund_cents", value_type: "positive_integer", lte_fact: "max_refund_cents" },
+          reason: { source: "literal", literal: "requested_by_customer" },
+        },
+        static_headers: { "Stripe-Version": "2024-06-20" },
+      },
+    };
+
+    const sampleInvocationAuthority = {
+      grant_id: "agrt_0123456789ab",
+      source_id: "asrc_0123456789ab",
+      source_slug: "stripe-refund-events",
+      source_version: 1,
+      attempt_epoch: 1,
+      facts_commitment_sha256: "sha256:" + "c".repeat(64),
+      operation_sha256: "sha256:" + "d".repeat(64),
+      operation_preview: {
+        connection: "stripe",
+        method: "POST",
+        origin: "https://api.stripe.com",
+        exact_path: "/v1/refunds",
+        content_type: "application/x-www-form-urlencoded",
+        body_preview: "amount=4500&charge=ch_1234&reason=requested_by_customer",
+        operation_sha256: "sha256:" + "d".repeat(64),
+        static_headers: { "Stripe-Version": "2024-06-20" },
+      },
+      dispatch_status: "consumed",
+      upstream_status: 200,
+      request_sha256: "sha256:" + "e".repeat(64),
+    };
+
+    const json = (payload: unknown, status = 200) =>
+      new Response(JSON.stringify(payload), {
+        status,
+        headers: { "Content-Type": "application/json" },
+      });
+
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const u = new URL(String(input));
+      const method = init?.method ?? "GET";
+      const pathAndQuery = `${u.pathname}${u.search}`;
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+      const headers: Record<string, string> = {};
+      if (init?.headers && typeof init.headers === "object") {
+        for (const [k, v] of Object.entries(init.headers as Record<string, string>)) {
+          headers[k] = String(v);
+        }
+      }
+      calls.push({ method, url: pathAndQuery, headers, body });
+
+      if (method === "GET" && u.pathname === "/api/v1/authority/sources") {
+        return json({ sources: [sampleSource] });
+      }
+      if (method === "POST" && u.pathname === "/api/v1/authority/sources") {
+        return json(sampleSource, 201);
+      }
+      if (method === "GET" && u.pathname === "/api/v1/authority/sources/asrc_0123456789ab") {
+        return json({ source: sampleSource, recent_deliveries: [sampleDelivery] });
+      }
+      if (method === "PUT" && u.pathname === "/api/v1/authority/sources/asrc_0123456789ab") {
+        return json({ ...sampleSource, version: 2, status: (body?.status as string) ?? "active" });
+      }
+      if (method === "POST" && u.pathname === "/api/v1/authority/sources/asrc_0123456789ab/rotate-secret") {
+        return json({
+          ...sampleSource,
+          version: 3,
+          previous_secret_expires_at: 1797382800,
+          signing_secret: "whsec_rotated_secret_987654",
+        });
+      }
+      if (method === "POST" && u.pathname === "/api/v1/authority/sources/asrc_0123456789ab/test-extract") {
+        return json({
+          valid: true,
+          event_type: "charge.dispute.closed",
+          external_event_id: "msg_evt_001",
+          business_operation_id: "ch_1234",
+          facts: { charge_id: "ch_1234", max_refund_cents: 5000 },
+          agent_visible_facts: { charge_id: "ch_1234", max_refund_cents: 5000 },
+          guest_visible_facts: { charge_id: "ch_1234", max_refund_cents: 5000 },
+        });
+      }
+      if (method === "POST" && u.pathname === "/api/v1/authority/sources/asrc_0123456789ab/events") {
+        return json({ accepted: true, deduplicated: false, grant: sampleGrant }, 201);
+      }
+      if (method === "GET" && u.pathname === "/api/v1/authority/grants") {
+        return json({ grants: [sampleGrant] });
+      }
+      if (method === "GET" && u.pathname === "/api/v1/authority/grants/agrt_0123456789ab") {
+        return json({ grant: sampleGrant, transitions: [sampleTransition] });
+      }
+      if (method === "POST" && u.pathname === "/api/v1/authority/grants/agrt_0123456789ab/revoke") {
+        return json({
+          grant: { ...sampleGrant, status: "revoked", revoked_at: 1797379300, revoked_by: "usr-1" },
+          cancelled_invocation_id: "pinv_cancelled_1",
+        });
+      }
+      if (method === "POST" && u.pathname === "/api/v1/authority/grants/agrt_0123456789ab/reconcile") {
+        return json({
+          grant: {
+            ...sampleGrant,
+            status: body?.action === "mark_consumed" ? "consumed" : "closed",
+            reconciled_at: 1797379400,
+            reconciled_by: "usr-1",
+            reconcile_note: body?.note,
+          },
+        });
+      }
+      if (method === "POST" && u.pathname === "/api/v1/procedures") {
+        return json(
+          {
+            procedure: { id: "proc_0123456789ab", org_id: "org-1", slug: "refund-eba", name: "Refund", description: "d", status: "draft", latest_revision: 1, policy: {}, pinned_tests: [], invocation_count: 0, pending_approvals_count: 0, created_at: 1, updated_at: 1 },
+            revision: { id: "prev_1", procedure_id: "proc_0123456789ab", revision: 1, status: "draft", summary: "init", source_go: "package procedure\n", input_schema: {}, output_schema: {}, requested_capabilities: [], authorized_capabilities: [], fixtures: body?.fixtures ?? [], authority: body?.authority ?? null, created_at: 1, updated_at: 1 },
+          },
+          201,
+        );
+      }
+      if (method === "POST" && u.pathname === "/api/v1/procedures/proc_0123456789ab/revisions") {
+        return json(
+          {
+            procedure: { id: "proc_0123456789ab", org_id: "org-1", slug: "refund-eba", name: "Refund", description: "d", status: "draft", latest_revision: 2, policy: {}, pinned_tests: [], invocation_count: 0, pending_approvals_count: 0, created_at: 1, updated_at: 1 },
+            revision: { id: "prev_2", procedure_id: "proc_0123456789ab", revision: 2, status: "draft", summary: "v2", source_go: "package procedure\n", input_schema: {}, output_schema: {}, requested_capabilities: [], authorized_capabilities: [], fixtures: [], authority: body?.authority ?? null, created_at: 1, updated_at: 1 },
+          },
+          201,
+        );
+      }
+      if (method === "POST" && u.pathname === "/api/v1/procedures/proc_0123456789ab/test-input") {
+        return json({
+          simulation_run: {
+            name: "custom",
+            category: "custom",
+            passed: true,
+            status: "completed",
+            traces: [],
+            host_verified_facts: [],
+            untrusted_claims: [],
+            effects: [],
+            duration_ms: 9,
+          },
+        });
+      }
+      if (method === "POST" && u.pathname === "/api/v1/procedures/refund-eba/invoke") {
+        return json({
+          invocation_id: "pinv_eba_1",
+          procedure_id: "proc_0123456789ab",
+          procedure_slug: "refund-eba",
+          org_id: "org-1",
+          revision: 2,
+          input: body?.input ?? {},
+          status: "completed",
+          effects: [],
+          outbox: [],
+          authority: sampleInvocationAuthority,
+          receipt_id: "rcpt_eba_1",
+          created_at: 1797379300,
+          updated_at: 1797379301,
+        });
+      }
+      if (method === "GET" && u.pathname === "/api/v1/receipts/rcpt_eba_1") {
+        return json({
+          id: "rcpt_eba_1",
+          org_id: "org-1",
+          sandbox_id: "sbx_eba_1",
+          trigger: "procedure_execute",
+          key_id: "k1",
+          payload_sha256: "sha256:abc",
+          issued_at: "2026-12-16T00:00:00Z",
+          envelope: { payloadType: "application/vnd.ring0.receipt+json", payload: "e30=", signatures: [] },
+          receipt: {
+            schema_version: "1",
+            receipt_id: "rcpt_eba_1",
+            issuer: "ring0",
+            issued_at: "2026-12-16T00:00:00Z",
+            trigger: "procedure_execute",
+            org_id: "org-1",
+            sandbox_id: "sbx_eba_1",
+            node_id: "ny2-epyc-01",
+            size: "micro",
+            generation: 1,
+            state_at_issue: "stopped",
+            started_at: "2026-12-16T00:00:00Z",
+            ended_at: "2026-12-16T00:00:01Z",
+            active_secs: 1,
+            compute_cost_usd: 0.0001,
+            egress: {
+              outbound_mode: "deny",
+              raw_ip_egress_blocked: true,
+              allowed_domains: ["api.stripe.com"],
+              observed_domains: [],
+              blocked_domains: [],
+              credential_rules_count: 1,
+              budget_rules_count: 0,
+              approval_rules_count: 0,
+            },
+            approvals: [],
+            procedure: {
+              procedure_id: "proc_0123456789ab",
+              procedure_slug: "refund-eba",
+              revision: 2,
+              invocation_id: "pinv_eba_1",
+              phase: "execute",
+              manifest_sha256: "sha256:" + "a".repeat(64),
+              authority_grant_id: "agrt_0123456789ab",
+              authority_source_id: "asrc_0123456789ab",
+              authority_source_version: 1,
+              authority_facts_commitment: "sha256:" + "c".repeat(64),
+              authority_operation_sha256: "sha256:" + "d".repeat(64),
+              authority_attempt_epoch: 1,
+              authority_dispatch_status: "consumed",
+              authority_upstream_status: 200,
+              authority_request_sha256: "sha256:" + "e".repeat(64),
+            },
+          },
+        });
+      }
+      return json({ error: "not_found", message: `${method} ${u.pathname}` }, 404);
+    };
+
+    const client = new Ring0Client({ apiUrl: "https://api.test", apiKey: VALID_KEY, fetch: mockFetch });
+
+    const sources = await client.listAuthoritySources();
+    assert.equal(sources.length, 1);
+    assert.equal(sources[0].id, "asrc_0123456789ab");
+
+    const createdSrc = await client.createAuthoritySource({
+      slug: "stripe-refund-events",
+      name: "Stripe Refund Events",
+      ingest_mode: "standard_webhooks",
+      allowed_procedures: [{ procedure_id: "proc_0123456789ab" }],
+      event_type_field: "/type",
+      allowed_event_types: ["charge.dispute.closed"],
+      event_id_pointer: "@header:webhook-id",
+      business_operation_id_pointer: "/data/charge_id",
+      facts_schema: sampleSource.facts_schema,
+    });
+    assert.equal(createdSrc.signing_secret, "whsec_generated_once_secret_123456");
+
+    const fetchedSrc = await client.getAuthoritySource("asrc_0123456789ab");
+    assert.equal(fetchedSrc.source.slug, "stripe-refund-events");
+    assert.equal(fetchedSrc.recent_deliveries.length, 1);
+
+    const updatedSrc = await client.updateAuthoritySource("asrc_0123456789ab", {
+      status: "disabled",
+      event_type_field: null,
+      default_ttl_secs: 7200,
+    });
+    assert.equal(updatedSrc.version, 2);
+    assert.equal(updatedSrc.status, "disabled");
+    assert.equal(calls.at(-1)?.body?.event_type_field, null);
+
+    const rotatedSrc = await client.rotateAuthoritySourceSecret("asrc_0123456789ab", {
+      grace_period_secs: 1800,
+    });
+    assert.equal(rotatedSrc.signing_secret, "whsec_rotated_secret_987654");
+    assert.equal(calls.at(-1)?.body?.grace_period_secs, 1800);
+
+    const dryRun = await client.testAuthoritySourceExtract("asrc_0123456789ab", {
+      payload: { type: "charge.dispute.closed", data: { charge_id: "ch_1234", amount: 5000 } },
+      webhook_id: "msg_evt_001",
+    });
+    assert.equal(dryRun.valid, true);
+    assert.equal(dryRun.business_operation_id, "ch_1234");
+    assert.equal(dryRun.agent_visible_facts?.max_refund_cents, 5000);
+
+    const minted = await client.mintAuthorityEvent("asrc_0123456789ab", {
+      payload: { id: "evt_1", type: "charge.dispute.closed", data: { charge_id: "ch_1234", amount: 5000 } },
+    });
+    assert.equal(minted.accepted, true);
+    assert.equal(minted.deduplicated, false);
+    assert.equal(minted.grant?.id, "agrt_0123456789ab");
+
+    const grants = await client.listAuthorityGrants({
+      source_id: "asrc_0123456789ab",
+      procedure_id: "proc_0123456789ab",
+      status: "active",
+      limit: 25,
+    });
+    assert.equal(grants.length, 1);
+    assert.equal(
+      calls.at(-1)?.url,
+      "/api/v1/authority/grants?source_id=asrc_0123456789ab&procedure_id=proc_0123456789ab&status=active&limit=25",
+    );
+
+    const fetchedGrant = await client.getAuthorityGrant("agrt_0123456789ab");
+    assert.equal(fetchedGrant.grant.id, "agrt_0123456789ab");
+    assert.equal(fetchedGrant.transitions?.length, 1);
+
+    const revokedGrant = await client.revokeAuthorityGrant("agrt_0123456789ab", {
+      reason: "customer_withdrew_request",
+    });
+    assert.equal(revokedGrant.grant.status, "revoked");
+    assert.equal(revokedGrant.cancelled_invocation_id, "pinv_cancelled_1");
+
+    const reconciledGrant = await client.reconcileAuthorityGrant("agrt_0123456789ab", {
+      action: "mark_consumed",
+      note: "Verified refund re_999 in Stripe dashboard",
+    });
+    assert.equal(reconciledGrant.grant.status, "consumed");
+    assert.equal(reconciledGrant.grant.reconcile_note, "Verified refund re_999 in Stripe dashboard");
+
+    // Verify authority fields on procedure create, revise, test-input, invoke, and receipts
+    const createdProc = await client.createProcedure({
+      slug: "refund-eba",
+      name: "Refund",
+      description: "Authority-bound refund",
+      source_go: "package procedure\n",
+      input_schema: { type: "object" },
+      output_schema: { type: "object" },
+      fixtures: [
+        {
+          name: "with_grant",
+          input: { refund_cents: 4500 },
+          authority_grant: {
+            source_id: "asrc_0123456789ab",
+            event_type: "charge.dispute.closed",
+            facts: { charge_id: "ch_1234", max_refund_cents: 5000 },
+          },
+        },
+      ],
+      authority: sampleAuthorityConfig,
+    });
+    assert.equal(createdProc.revision.authority?.require_grant, true);
+
+    const revisedProc = await client.createProcedureRevision("proc_0123456789ab", {
+      summary: "Tighten authority operation",
+      source_go: "package procedure\n// v2\n",
+      authority: sampleAuthorityConfig,
+    });
+    assert.equal(revisedProc.revision.authority?.operation?.method, "POST");
+
+    const simRun = await client.testProcedureInput("proc_0123456789ab", {
+      input: { refund_cents: 4500 },
+      authority_grant: {
+        source_slug: "stripe-refund-events",
+        facts: { charge_id: "ch_1234", max_refund_cents: 5000 },
+      },
+    });
+    assert.equal(simRun.passed, true);
+    assert.equal(
+      (calls.at(-1)?.body?.authority_grant as Record<string, unknown> | undefined)?.source_slug,
+      "stripe-refund-events",
+    );
+
+    const inv = await client.invokeProcedure("refund-eba", {
+      input: { refund_cents: 4500 },
+      grantId: "agrt_0123456789ab",
+      idempotencyKey: "eba-inv-1",
+    });
+    assert.equal(calls.at(-1)?.body?.grant_id, "agrt_0123456789ab");
+    assert.equal(inv.authority?.grant_id, "agrt_0123456789ab");
+    assert.equal(inv.authority?.operation_preview?.exact_path, "/v1/refunds");
+    assert.equal(inv.authority?.dispatch_status, "consumed");
+
+    const rcpt = await client.getReceipt("rcpt_eba_1");
+    assert.equal(rcpt.receipt.procedure?.authority_grant_id, "agrt_0123456789ab");
+    assert.equal(rcpt.receipt.procedure?.authority_facts_commitment, "sha256:" + "c".repeat(64));
+    assert.equal(rcpt.receipt.procedure?.authority_upstream_status, 200);
+
+    // Path traversal protection on authority IDs
+    await assert.rejects(
+      () => client.getAuthoritySource("../secrets"),
+      (err: unknown) => err instanceof Ring0Error && err.code === "invalid_argument",
+    );
+    await assert.rejects(
+      () => client.getAuthorityGrant("../other"),
+      (err: unknown) => err instanceof Ring0Error && err.code === "invalid_argument",
+    );
+
+    const visited = calls.map((c) => `${c.method} ${c.url.split("?")[0]}`);
+    for (const expected of [
+      "GET /api/v1/authority/sources",
+      "POST /api/v1/authority/sources",
+      "GET /api/v1/authority/sources/asrc_0123456789ab",
+      "PUT /api/v1/authority/sources/asrc_0123456789ab",
+      "POST /api/v1/authority/sources/asrc_0123456789ab/rotate-secret",
+      "POST /api/v1/authority/sources/asrc_0123456789ab/test-extract",
+      "POST /api/v1/authority/sources/asrc_0123456789ab/events",
+      "GET /api/v1/authority/grants",
+      "GET /api/v1/authority/grants/agrt_0123456789ab",
+      "POST /api/v1/authority/grants/agrt_0123456789ab/revoke",
+      "POST /api/v1/authority/grants/agrt_0123456789ab/reconcile",
+    ]) {
+      assert.ok(visited.includes(expected), `expected call ${expected}`);
+    }
+  });
+
+  it("exposes read-only deletion_protection on Sandbox and has no SDK mutator", async () => {
+    const client = new Ring0Client({
+      apiKey: "r0_test",
+      apiUrl: "https://api.ring0.test",
+      fetch: async (input, init) => {
+        const u = new URL(typeof input === "string" ? input : input.toString());
+        if (init?.method === "GET" && u.pathname === "/api/v1/sandboxes/sbx-dp") {
+          return new Response(
+            JSON.stringify({
+              id: "sbx-dp",
+              size: "micro",
+              region: "us-east",
+              state: "running",
+              nested_kvm: false,
+              generation: 1,
+              node_id: "n-1",
+              ssh_command: "ring0 ssh sbx-dp",
+              preview_base_url: "https://on.ring0.run/s/sbx-dp",
+              idle_hibernate_secs: 0,
+              hard_ttl_secs: 86400,
+              deletion_protection: true,
+              last_state_change_unix: 0,
+              created_at: "2026-12-19T00:00:00Z",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            error: "deletion_protected",
+            message: "sandbox 'sbx-dp' has deletion protection enabled",
+          }),
+          { status: 409, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const sbx = await client.getSandbox("sbx-dp");
+    assert.equal(sbx.deletion_protection, true);
+    assert.equal("setSandboxDeletionProtection" in client, false);
+    assert.equal("setDeletionProtection" in client, false);
+    await assert.rejects(
+      () => client.destroySandbox("sbx-dp"),
+      (err: unknown) => err instanceof Ring0Error && err.status === 409 && err.code === "deletion_protected",
+    );
   });
 });

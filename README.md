@@ -2,7 +2,7 @@
 
 Zero-dependency strict TypeScript ESM SDK for the [`ring0.run`](https://ring0.run) bare-metal Linux microVM Control Plane API (`/api/v1`). Built on Node 20+ native `fetch` with generated `.d.ts` declarations and structured `Ring0Error` responses.
 
-Use an API key from a subscribed organization. The [Console demo](https://ring0.run/console) runs only in the browser. `client.getDemoInfo()` returns its link and time limits.
+Use an API key from a subscribed organization.
 
 ## Using with AI Agents
 

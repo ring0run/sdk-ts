@@ -521,6 +521,7 @@ export interface Sandbox {
   rewind_buffer_size?: number;
   auto_checkpoint_on_exec?: boolean;
   doom_loop_status?: DoomLoopStatus | null;
+  deletion_protection?: boolean;
   last_state_change_unix: number;
   created_at: string;
 }
@@ -929,13 +930,6 @@ export interface LedgerEntry {
 export type SubscriptionPlan = "indie" | "pro" | "scale";
 /** The legacy value "free" identifies accounts without a subscription. */
 export type PlanTier = "free" | SubscriptionPlan;
-
-export interface DemoInfo {
-  console_url: string;
-  max_seconds: number;
-  idle_seconds: number;
-  interval_seconds: number;
-}
 
 export interface PlanView {
   id: SubscriptionPlan;
@@ -1367,6 +1361,28 @@ export interface ReceiptDebugArtifact {
   recent_egress_trace?: ReceiptEgressTraceEntry[];
 }
 
+export interface ReceiptProcedureMetadata {
+  procedure_id: string;
+  procedure_slug: string;
+  revision: number;
+  invocation_id: string;
+  phase: string;
+  manifest_sha256?: string;
+  artifact_sha256?: string | null;
+  input_sha256?: string | null;
+  plan_hash?: string | null;
+  idempotency_key?: string | null;
+  authority_grant_id?: string | null;
+  authority_source_id?: string | null;
+  authority_source_version?: number | null;
+  authority_facts_commitment?: string | null;
+  authority_operation_sha256?: string | null;
+  authority_attempt_epoch?: number | null;
+  authority_dispatch_status?: string | null;
+  authority_upstream_status?: number | null;
+  authority_request_sha256?: string | null;
+}
+
 export interface ExecutionReceiptPayload {
   schema_version: string;
   receipt_id: string;
@@ -1396,6 +1412,7 @@ export interface ExecutionReceiptPayload {
   llm_input_tokens?: number | null;
   llm_output_tokens?: number | null;
   llm_cache_read_tokens?: number | null;
+  procedure?: ReceiptProcedureMetadata | null;
 }
 
 export interface SignedExecutionReceipt {
@@ -1853,6 +1870,688 @@ export interface DeleteEvalResponse {
   eval_id: string;
 }
 
+// ---------------------------------------------------------------------------
+// Procedures
+// ---------------------------------------------------------------------------
+
+export type ProcedureCapabilityKind = "read" | "write" | "outbox" | string;
+export type ProcedureFixtureKind = "golden" | "mock_only" | "error_case" | string;
+export type ProcedureMockPhase = "plan" | "execute" | "any" | string;
+export type ProcedureStatus = "draft" | "pending_approval" | "active" | "disabled" | string;
+export type ProcedureRevisionStatus =
+  | "draft"
+  | "simulated"
+  | "pending_approval"
+  | "changes_requested"
+  | "approved"
+  | "superseded"
+  | string;
+export type ProcedureInvocationStatus =
+  | "running"
+  | "awaiting_approval"
+  | "completed"
+  | "completed_with_warnings"
+  | "rejected"
+  | "denied"
+  | "cancelled"
+  | "expired"
+  | "stale_plan"
+  | "failed"
+  | string;
+export type ApproveProcedureAction = "approve" | "request_changes" | "rollback";
+
+export interface ProcedureCapability {
+  kind: ProcedureCapabilityKind;
+  domain: string;
+  methods: string[];
+  path_prefix?: string;
+  secret_ref?: string | null;
+  header_name?: string | null;
+  header_prefix?: string | null;
+  target_name?: string | null;
+  description?: string | null;
+}
+
+export interface ProcedureHttpMock {
+  method: string;
+  domain: string;
+  path_prefix?: string;
+  status_code: number;
+  body?: unknown;
+  phase?: ProcedureMockPhase | null;
+}
+
+export interface AuthorityFixtureGrant {
+  source_id?: string | null;
+  source_slug?: string | null;
+  event_type?: string | null;
+  facts?: Record<string, unknown>;
+  expires_at?: number | null;
+}
+
+export interface ProcedureFixture {
+  name: string;
+  kind?: ProcedureFixtureKind;
+  input: Record<string, unknown>;
+  expected_status?: string | null;
+  expected_decision?: string | null;
+  http_mocks?: ProcedureHttpMock[];
+  authority_grant?: AuthorityFixtureGrant | null;
+}
+
+export interface ProcedurePolicy {
+  auto_approve_max?: number | null;
+  policy_field?: string | null;
+  daily_value_cap?: number | null;
+  max_pending_approvals: number;
+  rate_limit_per_hour: number;
+  concurrency_limit: number;
+  concurrency_key?: string | null;
+  max_phase_duration_secs: number;
+  approval_timeout_secs: number;
+  require_approval_always: boolean;
+  allowed_caller_key_ids: string[];
+}
+
+export interface ProcedurePolicyPatch {
+  auto_approve_max?: number | null;
+  policy_field?: string | null;
+  daily_value_cap?: number | null;
+  max_pending_approvals?: number;
+  rate_limit_per_hour?: number;
+  concurrency_limit?: number;
+  concurrency_key?: string | null;
+  max_phase_duration_secs?: number;
+  approval_timeout_secs?: number;
+  require_approval_always?: boolean;
+  allowed_caller_key_ids?: string[];
+}
+
+export interface ProcedurePinnedTest {
+  id?: string;
+  name: string;
+  input: Record<string, unknown>;
+  expected_status: string;
+  expected_decision?: string | null;
+  simulate_decision?: string | null;
+  simulate_drift?: boolean;
+  created_at?: number;
+  created_by?: string | null;
+}
+
+export interface ProcedureSingleSimResult {
+  name: string;
+  category: string;
+  passed: boolean;
+  status: string;
+  plan?: Record<string, unknown> | null;
+  output?: Record<string, unknown> | null;
+  error?: string | null;
+  traces: Array<Record<string, unknown>>;
+  host_verified_facts: Array<string | Record<string, unknown>>;
+  untrusted_claims: Array<string | Record<string, unknown>>;
+  effects: Array<Record<string, unknown>>;
+  duration_ms: number;
+}
+
+export interface ProcedureSimulationReport {
+  passed: boolean;
+  build_ok: boolean;
+  static_checks_ok: boolean;
+  static_issues: Array<string | Record<string, unknown>>;
+  golden_passed: number;
+  golden_total: number;
+  adversarial_passed: number;
+  adversarial_total: number;
+  approval_branches_passed: number;
+  approval_branches_total: number;
+  pinned_passed: number;
+  pinned_total: number;
+  observed_capabilities: ProcedureCapability[];
+  untested_capabilities: Array<ProcedureCapability | string>;
+  cases: ProcedureSingleSimResult[];
+  behavioral_diff: Array<string | Record<string, unknown>>;
+  simulated_at: number;
+}
+
+export interface ProcedureRecord {
+  id: string;
+  org_id: string;
+  slug: string;
+  name: string;
+  description: string;
+  status: ProcedureStatus;
+  active_revision?: number | null;
+  latest_revision: number;
+  policy: ProcedurePolicy;
+  pinned_tests: ProcedurePinnedTest[];
+  invocation_count: number;
+  pending_approvals_count: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ProcedureRevisionRecord {
+  id: string;
+  procedure_id: string;
+  revision: number;
+  status: ProcedureRevisionStatus;
+  summary: string;
+  source_go: string;
+  input_schema: Record<string, unknown>;
+  output_schema: Record<string, unknown>;
+  requested_capabilities: ProcedureCapability[];
+  authorized_capabilities: ProcedureCapability[];
+  fixtures: ProcedureFixture[];
+  authority?: ProcedureAuthorityConfig | null;
+  artifact_sha256?: string | null;
+  manifest_sha256?: string | null;
+  approved_artifact_sha256?: string | null;
+  approved_manifest_sha256?: string | null;
+  simulation?: ProcedureSimulationReport | null;
+  review_note?: string | null;
+  approved_by?: string | null;
+  approved_at?: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ProcedureInvocationRecord {
+  invocation_id: string;
+  procedure_id: string;
+  procedure_slug: string;
+  org_id: string;
+  revision: number;
+  manifest_sha256?: string | null;
+  caller_key_id?: string | null;
+  idempotency_key?: string | null;
+  input_sha256?: string | null;
+  input: Record<string, unknown>;
+  status: ProcedureInvocationStatus;
+  plan?: Record<string, unknown> | null;
+  plan_hash?: string | null;
+  plan_summary?: string | null;
+  policy_fields?: Record<string, unknown> | null;
+  approval?: Record<string, unknown> | null;
+  effects: Array<Record<string, unknown>>;
+  outbox: Array<Record<string, unknown>>;
+  output?: Record<string, unknown> | null;
+  error_code?: string | null;
+  error_message?: string | null;
+  authority?: ProcedureInvocationAuthority | null;
+  receipt_id?: string | null;
+  plan_duration_ms?: number | null;
+  execute_duration_ms?: number | null;
+  created_at: number;
+  updated_at: number;
+  completed_at?: number | null;
+}
+
+export interface ListProceduresQuery {
+  status?: string;
+  limit?: number;
+}
+
+export interface ProcedureSimulationProgress {
+  procedure_id: string;
+  slug: string;
+  revision: number;
+  stage: string;
+  message: string;
+  completed: number;
+  total: number;
+  started_at: number;
+  updated_at: number;
+}
+
+export interface ListProceduresResponse {
+  procedures: ProcedureRecord[];
+  active_simulations?: ProcedureSimulationProgress[];
+}
+
+export interface CreateProcedureRequest {
+  slug: string;
+  name: string;
+  description: string;
+  source_go: string;
+  input_schema: Record<string, unknown>;
+  output_schema: Record<string, unknown>;
+  requested_capabilities?: ProcedureCapability[];
+  fixtures?: ProcedureFixture[];
+  policy?: ProcedurePolicyPatch;
+  authority?: ProcedureAuthorityConfig;
+}
+
+export interface CreateProcedureResponse {
+  procedure: ProcedureRecord;
+  revision: ProcedureRevisionRecord;
+}
+
+export interface GetProcedureResponse {
+  procedure: ProcedureRecord;
+  revisions: ProcedureRevisionRecord[];
+  active_simulation?: ProcedureSimulationProgress | null;
+}
+
+export interface CreateProcedureRevisionRequest {
+  summary: string;
+  source_go: string;
+  input_schema?: Record<string, unknown>;
+  output_schema?: Record<string, unknown>;
+  requested_capabilities?: ProcedureCapability[];
+  fixtures?: ProcedureFixture[];
+  authority?: ProcedureAuthorityConfig;
+}
+
+export interface CreateProcedureRevisionResponse {
+  procedure: ProcedureRecord;
+  revision: ProcedureRevisionRecord;
+}
+
+export interface SimulateProcedureRequest {
+  revision?: number;
+  run_adversarial?: boolean;
+}
+
+export interface SimulateProcedureResponse {
+  procedure: ProcedureRecord;
+  revision: ProcedureRevisionRecord;
+  simulation: ProcedureSimulationReport;
+}
+
+export interface SubmitProcedureRequest {
+  revision?: number;
+}
+
+export interface SubmitProcedureResponse {
+  procedure: ProcedureRecord;
+  revision: ProcedureRevisionRecord;
+  review_url: string;
+}
+
+export interface TestProcedureInputRequest {
+  revision?: number;
+  input: Record<string, unknown>;
+  simulate_decision?: "approve" | "deny";
+  simulate_drift?: boolean;
+  simulate_outbox_failure?: boolean;
+  fixtures_override?: ProcedureFixture[];
+  authority_grant?: AuthorityFixtureGrant;
+}
+
+export interface TestProcedureInputResponse {
+  simulation_run: ProcedureSingleSimResult;
+}
+
+export interface SaveProcedureTestCaseRequest {
+  name: string;
+  input: Record<string, unknown>;
+  expected_status: string;
+  expected_decision?: string;
+  simulate_decision?: string;
+  simulate_drift?: boolean;
+}
+
+export interface SaveProcedureTestCaseResponse {
+  procedure: ProcedureRecord;
+  test_case: ProcedurePinnedTest;
+}
+
+export interface ApproveProcedureRequest {
+  action: ApproveProcedureAction;
+  revision?: number;
+  note?: string;
+  authorized_capabilities?: ProcedureCapability[];
+}
+
+export interface ApproveProcedureResponse {
+  procedure: ProcedureRecord;
+  revision: ProcedureRevisionRecord;
+}
+
+export interface UpdateProcedurePolicyRequest extends ProcedurePolicyPatch {
+  status?: "active" | "disabled";
+}
+
+export interface UpdateProcedurePolicyResponse {
+  procedure: ProcedureRecord;
+}
+
+export interface InvokeProcedureRequest {
+  input: Record<string, unknown>;
+  revision?: number;
+  /** Caller-generated idempotency key (sent via both `Idempotency-Key` header and `idempotency_key` body field). */
+  idempotency_key?: string;
+  /** Alias for `idempotency_key`. */
+  idempotencyKey?: string;
+  /** Optional single-use authority grant ID (`agrt_...`) required for authority-bound procedures. */
+  grant_id?: string;
+  /** Alias for `grant_id`. */
+  grantId?: string;
+}
+
+export interface ListProcedureInvocationsQuery {
+  status?: string;
+  limit?: number;
+}
+
+export interface ListProcedureInvocationsResponse {
+  invocations: ProcedureInvocationRecord[];
+}
+
+export interface DecideProcedureApprovalRequest {
+  decision: "approve" | "deny";
+  note?: string;
+}
+
+export interface ActOnProcedureInvocationRequest {
+  action: "cancel" | "retry_outbox";
+  note?: string;
+}
+
+interface ProcedureInvocationEnvelope {
+  invocation: ProcedureInvocationRecord;
+}
+
+// ---------------------------------------------------------------------------
+// Event-Bound Authority
+// ---------------------------------------------------------------------------
+
+export type AuthorityIngestMode = "stripe_v1" | "standard_webhooks" | "api_mint" | string;
+export type AuthoritySourceStatus = "active" | "disabled" | string;
+export type AuthorityGrantStatus =
+  | "active"
+  | "reserved"
+  | "executing"
+  | "dispatching"
+  | "consumed"
+  | "reconciliation_required"
+  | "closed"
+  | "revoked"
+  | "expired"
+  | string;
+export type AuthorityFactValueType = "string" | "integer" | "boolean" | string;
+export type AuthorityFactStringFormat = "id_token" | "text" | "enum" | string;
+export type AuthorityFieldSource = "fact" | "plan" | "literal" | string;
+export type AuthorityFieldValueType =
+  | "string"
+  | "integer"
+  | "positive_integer"
+  | "boolean"
+  | string;
+export type AuthorityOperationMethod = "POST" | "PUT" | "PATCH" | "DELETE" | string;
+export type AuthorityOperationEncoding = "json" | "form" | "empty" | string;
+export type ReconcileAuthorityGrantAction = "mark_consumed" | "close_without_effect";
+
+export interface AuthorityFieldBinding {
+  source: AuthorityFieldSource;
+  fact?: string | null;
+  plan_pointer?: string | null;
+  literal?: string | number | boolean | null;
+  value_type?: AuthorityFieldValueType | null;
+  lte_fact?: string | null;
+  eq_fact?: string | null;
+  one_of?: string[];
+}
+
+export interface AuthorityOperationSpec {
+  connection: string;
+  method: AuthorityOperationMethod;
+  origin: string;
+  path_template: string;
+  encoding: AuthorityOperationEncoding;
+  fields?: Record<string, AuthorityFieldBinding>;
+  static_headers?: Record<string, string>;
+}
+
+export interface ProcedureAuthorityConfig {
+  require_grant: boolean;
+  allowed_source_ids: string[];
+  waive_human_approval?: boolean;
+  operation?: AuthorityOperationSpec | null;
+}
+
+export interface CompiledAuthorityOperationPreview {
+  connection: string;
+  method: string;
+  origin: string;
+  exact_path: string;
+  content_type: string;
+  body_preview: string;
+  body_preview_truncated?: boolean;
+  body_bytes_len?: number;
+  operation_sha256: string;
+  static_headers?: Record<string, string>;
+}
+
+export interface ProcedureInvocationAuthority {
+  grant_id: string;
+  source_id: string;
+  source_slug: string;
+  source_version: number;
+  attempt_epoch: number;
+  facts_commitment_sha256: string;
+  operation_sha256?: string | null;
+  operation_preview?: CompiledAuthorityOperationPreview | null;
+  dispatch_status?: string | null;
+  upstream_status?: number | null;
+  request_sha256?: string | null;
+}
+
+export interface AuthorityPinnedProcedure {
+  procedure_id: string;
+  manifest_sha256?: string | null;
+}
+
+export interface AuthorityFactExtractor {
+  name: string;
+  pointer: string;
+  value_type: AuthorityFactValueType;
+  required?: boolean;
+  string_format?: AuthorityFactStringFormat | null;
+  allowed_values?: string[];
+  max_len?: number | null;
+  min_int?: number | null;
+  max_int?: number | null;
+  agent_visible?: boolean;
+  guest_visible?: boolean;
+}
+
+export interface AuthoritySourceView {
+  id: string;
+  org_id: string;
+  slug: string;
+  name: string;
+  description: string;
+  status: AuthoritySourceStatus;
+  version: number;
+  ingest_mode: AuthorityIngestMode;
+  ingest_url?: string | null;
+  authority_namespace: string;
+  allowed_procedures: AuthorityPinnedProcedure[];
+  event_type_field?: string | null;
+  allowed_event_types: string[];
+  event_id_pointer: string;
+  business_operation_id_pointer: string;
+  facts_schema: AuthorityFactExtractor[];
+  default_ttl_secs: number;
+  max_mints_per_hour: number;
+  max_active_grants: number;
+  has_signing_secret: boolean;
+  previous_secret_expires_at?: number | null;
+  signing_secret?: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface AuthorityDeliveryRecord {
+  id: string;
+  org_id: string;
+  source_id: string;
+  status: string;
+  reason: string;
+  event_type?: string | null;
+  grant_id?: string | null;
+  created_at: number;
+}
+
+export interface AuthorityGrantView {
+  id: string;
+  org_id?: string;
+  source_id: string;
+  source_slug: string;
+  source_version?: number;
+  authority_namespace?: string;
+  external_event_id?: string;
+  business_operation_id?: string;
+  event_type: string;
+  event_payload_sha256?: string;
+  facts?: Record<string, unknown>;
+  visible_facts?: Record<string, unknown>;
+  facts_commitment_sha256?: string;
+  allowed_procedures: AuthorityPinnedProcedure[];
+  status: AuthorityGrantStatus;
+  attempt_epoch?: number;
+  reserved_by_invocation_id?: string | null;
+  reservation_expires_at?: number | null;
+  consumed_by_invocation_id?: string | null;
+  operation_sha256?: string | null;
+  dispatch_started_at?: number | null;
+  dispatch_upstream_status?: number | null;
+  dispatch_request_sha256?: string | null;
+  consumed_at?: number | null;
+  revoked_at?: number | null;
+  revoked_by?: string | null;
+  reconciled_at?: number | null;
+  reconciled_by?: string | null;
+  reconcile_note?: string | null;
+  expires_at: number;
+  created_at: number;
+  updated_at?: number;
+}
+
+export interface AuthorityTransitionRecord {
+  id: string;
+  grant_id: string;
+  org_id: string;
+  from_status: string;
+  to_status: string;
+  attempt_epoch: number;
+  invocation_id?: string | null;
+  actor: string;
+  reason: string;
+  created_at: number;
+}
+
+export interface ListAuthoritySourcesResponse {
+  sources: AuthoritySourceView[];
+}
+
+export interface CreateAuthoritySourceRequest {
+  slug: string;
+  name: string;
+  description?: string;
+  ingest_mode: AuthorityIngestMode;
+  authority_namespace?: string | null;
+  allowed_procedures: AuthorityPinnedProcedure[];
+  event_type_field?: string | null;
+  allowed_event_types?: string[];
+  event_id_pointer: string;
+  business_operation_id_pointer: string;
+  facts_schema?: AuthorityFactExtractor[];
+  default_ttl_secs?: number;
+  max_mints_per_hour?: number;
+  max_active_grants?: number;
+  signing_secret?: string | null;
+}
+
+export interface GetAuthoritySourceResponse {
+  source: AuthoritySourceView;
+  recent_deliveries: AuthorityDeliveryRecord[];
+}
+
+export interface UpdateAuthoritySourceRequest {
+  name?: string;
+  description?: string;
+  status?: "active" | "disabled";
+  allowed_procedures?: AuthorityPinnedProcedure[];
+  event_type_field?: string | null;
+  allowed_event_types?: string[];
+  event_id_pointer?: string;
+  business_operation_id_pointer?: string;
+  facts_schema?: AuthorityFactExtractor[];
+  default_ttl_secs?: number;
+  max_mints_per_hour?: number;
+  max_active_grants?: number;
+}
+
+export interface RotateAuthoritySecretRequest {
+  signing_secret?: string | null;
+  grace_period_secs?: number;
+}
+
+export interface TestAuthorityExtractRequest {
+  payload: Record<string, unknown>;
+  webhook_id?: string | null;
+}
+
+export interface TestAuthorityExtractResponse {
+  valid: boolean;
+  event_type?: string;
+  external_event_id?: string;
+  business_operation_id?: string;
+  facts?: Record<string, unknown>;
+  agent_visible_facts?: Record<string, unknown>;
+  guest_visible_facts?: Record<string, unknown>;
+  error_code?: string;
+  error_message?: string;
+}
+
+export interface MintAuthorityEventRequest {
+  payload: Record<string, unknown>;
+}
+
+export interface MintAuthorityEventResponse {
+  accepted: boolean;
+  deduplicated?: boolean;
+  reason?: string;
+  grant?: AuthorityGrantView;
+}
+
+export interface ListAuthorityGrantsQuery {
+  source_id?: string;
+  procedure_id?: string;
+  status?: string;
+  limit?: number;
+}
+
+export interface ListAuthorityGrantsResponse {
+  grants: AuthorityGrantView[];
+}
+
+export interface GetAuthorityGrantResponse {
+  grant: AuthorityGrantView;
+  transitions?: AuthorityTransitionRecord[];
+}
+
+export interface RevokeAuthorityGrantRequest {
+  reason?: string;
+}
+
+export interface RevokeAuthorityGrantResponse {
+  grant: AuthorityGrantView;
+  cancelled_invocation_id?: string | null;
+}
+
+export interface ReconcileAuthorityGrantRequest {
+  action: ReconcileAuthorityGrantAction;
+  note: string;
+}
+
+export interface ReconcileAuthorityGrantResponse {
+  grant: AuthorityGrantView;
+}
+
 export interface SnapshotVolumeRequest {
   sandbox_id: string;
   revision?: string;
@@ -1960,6 +2659,8 @@ export interface GitHubActionsIntegration {
   auto_terminate_on_complete: boolean;
   freeze_on_failure?: boolean;
   freeze_ttl_hours?: number;
+  allow_public_repos?: boolean;
+  allow_fork_prs?: boolean;
   enabled: boolean;
   webhook_url?: string;
   jobs_dispatched?: number;
@@ -2047,6 +2748,8 @@ export interface CreateGitHubActionsIntegrationRequest {
   auto_terminate_on_complete?: boolean;
   freeze_on_failure?: boolean;
   freeze_ttl_hours?: number;
+  allow_public_repos?: boolean;
+  allow_fork_prs?: boolean;
 }
 
 export interface CreateGitHubActionsIntegrationResponse {
@@ -2079,6 +2782,8 @@ export interface UpdateGitHubActionsIntegrationRequest {
   auto_terminate_on_complete?: boolean;
   freeze_on_failure?: boolean;
   freeze_ttl_hours?: number;
+  allow_public_repos?: boolean;
+  allow_fork_prs?: boolean;
 }
 
 export interface UpdateGitHubActionsIntegrationResponse {
@@ -2176,6 +2881,8 @@ export interface LinkGitHubAppInstallationRequest {
   runner_group_id?: number;
   runner_version?: string;
   auto_terminate_on_complete?: boolean;
+  allow_public_repos?: boolean;
+  allow_fork_prs?: boolean;
 }
 
 export interface LinkGitHubAppInstallationResponse {
@@ -2362,6 +3069,7 @@ export interface Ring0ClientOptions {
   timeoutMs?: number;
   retryAttempts?: number;
   retryBaseMs?: number;
+  maxRetryDelayMs?: number;
   fetch?: typeof globalThis.fetch;
 }
 
@@ -2371,6 +3079,7 @@ export interface Ring0ErrorDetails {
   body?: unknown;
   method?: string;
   path?: string;
+  retryAfterSecs?: number;
   cause?: unknown;
 }
 
@@ -2394,6 +3103,7 @@ export class Ring0Error extends Error {
   readonly body: unknown;
   readonly method?: string;
   readonly path?: string;
+  readonly retryAfterSecs?: number;
 
   constructor(message: string, details: Ring0ErrorDetails = {}) {
     super(message, details.cause !== undefined ? { cause: details.cause } : undefined);
@@ -2403,6 +3113,7 @@ export class Ring0Error extends Error {
     this.body = details.body;
     this.method = details.method;
     this.path = details.path;
+    this.retryAfterSecs = details.retryAfterSecs;
   }
 }
 
@@ -2506,7 +3217,34 @@ function encodeBase64(data: Uint8Array | ArrayBuffer): string {
   return btoa(binary);
 }
 
-const RETRYABLE_HTTP_STATUS = new Set([429, 502, 503, 504]);
+const DEFAULT_USER_AGENT = "ring0-sdk-ts/0.12.0"; // x-release-please-version
+const RETRYABLE_SERVER_STATUS = new Set([502, 503, 504]);
+const DEFAULT_MAX_RETRY_DELAY_MS = 60_000;
+
+function parseRetryAfterHeader(headerValue: string | null | undefined, nowMs = Date.now()): number | undefined {
+  if (!headerValue) return undefined;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const secs = Number(trimmed);
+    return Number.isFinite(secs) && secs >= 0 ? secs : undefined;
+  }
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isNaN(dateMs)) {
+    return Math.max(0, (dateMs - nowMs) / 1000);
+  }
+  return undefined;
+}
+
+function parseRetryAfterBody(body: unknown): number | undefined {
+  if (body !== null && typeof body === "object") {
+    const val = (body as Record<string, unknown>).retry_after_secs;
+    if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
+      return val;
+    }
+  }
+  return undefined;
+}
 
 function combineSignals(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal | undefined {
   const timeout =
@@ -2545,6 +3283,7 @@ export class Ring0Client {
   readonly timeoutMs: number;
   readonly retryAttempts: number;
   readonly retryBaseMs: number;
+  readonly maxRetryDelayMs: number;
   private readonly _fetch: typeof globalThis.fetch;
 
   constructor(options: Ring0ClientOptions = {}) {
@@ -2554,8 +3293,9 @@ export class Ring0Client {
     this.edgeUrl = normalizeEdgeBase(options.edgeUrl ?? env.RING0_EDGE_URL ?? DEFAULT_EDGE_URL);
     this.apiKey = options.apiKey ?? env.RING0_API_KEY ?? "";
     this.timeoutMs = options.timeoutMs ?? 60_000;
-    this.retryAttempts = Math.max(1, options.retryAttempts ?? 1);
+    this.retryAttempts = Math.max(1, options.retryAttempts ?? 3);
     this.retryBaseMs = Math.max(1, options.retryBaseMs ?? 500);
+    this.maxRetryDelayMs = Math.max(0, options.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS);
     this._fetch = options.fetch ?? globalThis.fetch;
 
     if (typeof this._fetch !== "function") {
@@ -2614,6 +3354,9 @@ export class Ring0Client {
     }
 
     const headers: Record<string, string> = { ...extraHeaders };
+    if (!Object.keys(headers).some((k) => k.toLowerCase() === "user-agent")) {
+      headers["User-Agent"] = DEFAULT_USER_AGENT;
+    }
     if (auth && this.apiKey) {
       headers["Authorization"] = `Bearer ${this.apiKey}`;
     }
@@ -2623,7 +3366,7 @@ export class Ring0Client {
       headers["Content-Type"] = headers["Content-Type"] ?? "application/json";
     }
 
-    const maxAttempts = retry ? this.retryAttempts : 1;
+    const maxAttempts = this.retryAttempts;
     let response: Response | undefined;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       const init: RequestInit = { method, headers, body: serializedBody };
@@ -2648,13 +3391,41 @@ export class Ring0Client {
       }
 
       if (response.ok) break;
-      if (attempt + 1 < maxAttempts && RETRYABLE_HTTP_STATUS.has(response.status)) {
+      const headerRetryAfter = parseRetryAfterHeader(response.headers?.get("retry-after"));
+      let preReadText: string | undefined;
+      let retryAfterSecs = headerRetryAfter;
+
+      if (response.status === 429) {
+        if (retryAfterSecs === undefined) {
+          preReadText = await response.text().catch(() => "");
+          try {
+            const parsed = preReadText ? JSON.parse(preReadText) : undefined;
+            retryAfterSecs = parseRetryAfterBody(parsed);
+          } catch {
+            retryAfterSecs = undefined;
+          }
+        }
+        // Only retry HTTP 429 when the server signals a transient backoff via Retry-After
+        // or retry_after_secs (capacity / rate-limit 429s). Plan/quota/limit 429s omit both.
+        if (attempt + 1 < maxAttempts && retryAfterSecs !== undefined) {
+          if (preReadText === undefined) {
+            await response.body?.cancel().catch(() => {});
+          }
+          const delayMs = Math.min(Math.max(0, Math.round(retryAfterSecs * 1000)), this.maxRetryDelayMs);
+          await sleepWithSignal(delayMs, signal);
+          continue;
+        }
+      } else if (retry && attempt + 1 < maxAttempts && RETRYABLE_SERVER_STATUS.has(response.status)) {
         await response.body?.cancel().catch(() => {});
-        const delayMs = Math.min(this.retryBaseMs * 2 ** attempt, 10_000);
+        const delayMs =
+          headerRetryAfter !== undefined
+            ? Math.min(Math.max(0, Math.round(headerRetryAfter * 1000)), this.maxRetryDelayMs)
+            : Math.min(this.retryBaseMs * 2 ** attempt, 10_000);
         await sleepWithSignal(delayMs, signal);
         continue;
       }
-      await this._throwApiError(response, method, path);
+
+      await this._throwApiError(response, method, path, preReadText, retryAfterSecs);
     }
 
     if (!response) {
@@ -2697,8 +3468,14 @@ export class Ring0Client {
     }
   }
 
-  private async _throwApiError(response: Response, method: string, path: string): Promise<never> {
-    const rawText = await response.text().catch(() => "");
+  private async _throwApiError(
+    response: Response,
+    method: string,
+    path: string,
+    preReadText?: string,
+    retryAfterSecs?: number,
+  ): Promise<never> {
+    const rawText = preReadText !== undefined ? preReadText : await response.text().catch(() => "");
     let parsed: unknown;
     try {
       parsed = rawText ? JSON.parse(rawText) : undefined;
@@ -2716,6 +3493,10 @@ export class Ring0Client {
       typeof parsedObj?.message === "string"
         ? parsedObj.message
         : rawText || response.statusText || `HTTP ${response.status}`;
+    const effectiveRetryAfter =
+      retryAfterSecs ??
+      parseRetryAfterHeader(response.headers?.get("retry-after")) ??
+      parseRetryAfterBody(parsed);
 
     throw new Ring0Error(`ring0 API error (${response.status} ${code}): ${message}`, {
       status: response.status,
@@ -2723,6 +3504,7 @@ export class Ring0Client {
       body: parsed ?? rawText,
       method,
       path,
+      retryAfterSecs: effectiveRetryAfter,
     });
   }
 
@@ -2743,11 +3525,6 @@ export class Ring0Client {
   /** GET /api/v1/console/overview */
   async getConsoleOverview(): Promise<ConsoleOverview> {
     return this._request<ConsoleOverview>("GET", "/console/overview");
-  }
-
-  /** POST /api/v1/demo returns information only. Use the Console to run a demo. */
-  async getDemoInfo(): Promise<DemoInfo> {
-    return this._request<DemoInfo>("POST", "/demo", { body: { action: "info" } });
   }
 
   /** GET /api/v1/billing/plans (unauthenticated) */
@@ -2794,7 +3571,8 @@ export class Ring0Client {
       rewind_buffer_size: req.rewind_buffer_size,
       auto_checkpoint_on_exec: req.auto_checkpoint_on_exec,
     });
-    const headers = req.idempotency_key ? { "Idempotency-Key": req.idempotency_key } : undefined;
+    const idempotencyKey = req.idempotency_key || crypto.randomUUID();
+    const headers = { "Idempotency-Key": idempotencyKey };
     return this._request<Sandbox>("POST", "/sandboxes", {
       body: payload,
       headers,
@@ -4328,6 +5106,8 @@ export class Ring0Client {
       auto_terminate_on_complete: req.auto_terminate_on_complete,
       freeze_on_failure: req.freeze_on_failure,
       freeze_ttl_hours: req.freeze_ttl_hours,
+      allow_public_repos: req.allow_public_repos,
+      allow_fork_prs: req.allow_fork_prs,
     });
     const data = await this._request<Record<string, unknown>>(
       "POST",
@@ -4379,6 +5159,8 @@ export class Ring0Client {
       auto_terminate_on_complete: req.auto_terminate_on_complete,
       freeze_on_failure: req.freeze_on_failure,
       freeze_ttl_hours: req.freeze_ttl_hours,
+      allow_public_repos: req.allow_public_repos,
+      allow_fork_prs: req.allow_fork_prs,
     });
     const data = await this._request<Record<string, unknown>>(
       "PATCH",
@@ -4598,6 +5380,8 @@ export class Ring0Client {
       runner_group_id: req.runner_group_id,
       runner_version: req.runner_version,
       auto_terminate_on_complete: req.auto_terminate_on_complete,
+      allow_public_repos: req.allow_public_repos,
+      allow_fork_prs: req.allow_fork_prs,
     });
     const data = await this._request<Record<string, unknown>>(
       "POST",
@@ -5016,6 +5800,526 @@ export class Ring0Client {
     return this._request<DeleteEvalResponse>("DELETE", `/evals/${encodePathSegment(evalId)}`, {
       signal,
     });
+  }
+
+  // -------------------------------------------------------------------------
+  // Procedures
+  // -------------------------------------------------------------------------
+
+  /** GET /api/v1/procedures */
+  async listProcedures(
+    query: ListProceduresQuery = {},
+    signal?: AbortSignal,
+  ): Promise<ProcedureRecord[]> {
+    const data = await this._request<ProcedureRecord[] | ListProceduresResponse>(
+      "GET",
+      "/procedures",
+      {
+        query: {
+          status: query.status,
+          limit: query.limit,
+        },
+        signal,
+        retry: true,
+      },
+    );
+    return Array.isArray(data) ? data : (data?.procedures ?? []);
+  }
+
+  /** POST /api/v1/procedures */
+  async createProcedure(
+    req: CreateProcedureRequest,
+    signal?: AbortSignal,
+  ): Promise<CreateProcedureResponse> {
+    const payload = stripUndefined({
+      slug: req.slug,
+      name: req.name,
+      description: req.description,
+      source_go: req.source_go,
+      input_schema: req.input_schema,
+      output_schema: req.output_schema,
+      requested_capabilities: req.requested_capabilities,
+      fixtures: req.fixtures,
+      policy: req.policy,
+      authority: req.authority,
+    });
+    return this._request<CreateProcedureResponse>("POST", "/procedures", {
+      body: payload,
+      signal,
+    });
+  }
+
+  /** GET /api/v1/procedures/{procedure_id} */
+  async getProcedure(procedureId: string, signal?: AbortSignal): Promise<GetProcedureResponse> {
+    return this._request<GetProcedureResponse>(
+      "GET",
+      `/procedures/${encodePathSegment(procedureId)}`,
+      { signal, retry: true },
+    );
+  }
+
+  /** POST /api/v1/procedures/{procedure_id}/revisions */
+  async createProcedureRevision(
+    procedureId: string,
+    req: CreateProcedureRevisionRequest,
+    signal?: AbortSignal,
+  ): Promise<CreateProcedureRevisionResponse> {
+    const payload = stripUndefined({
+      summary: req.summary,
+      source_go: req.source_go,
+      input_schema: req.input_schema,
+      output_schema: req.output_schema,
+      requested_capabilities: req.requested_capabilities,
+      fixtures: req.fixtures,
+      authority: req.authority,
+    });
+    return this._request<CreateProcedureRevisionResponse>(
+      "POST",
+      `/procedures/${encodePathSegment(procedureId)}/revisions`,
+      { body: payload, signal },
+    );
+  }
+
+  /** POST /api/v1/procedures/{procedure_id}/simulate */
+  async simulateProcedure(
+    procedureId: string,
+    req: SimulateProcedureRequest = {},
+    signal?: AbortSignal,
+  ): Promise<SimulateProcedureResponse> {
+    const payload = stripUndefined({
+      revision: req.revision,
+      run_adversarial: req.run_adversarial,
+    });
+    return this._request<SimulateProcedureResponse>(
+      "POST",
+      `/procedures/${encodePathSegment(procedureId)}/simulate`,
+      {
+        body: payload,
+        signal,
+        timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 180_000) : this.timeoutMs,
+      },
+    );
+  }
+
+  /** POST /api/v1/procedures/{procedure_id}/submit */
+  async submitProcedureForApproval(
+    procedureId: string,
+    req: SubmitProcedureRequest = {},
+    signal?: AbortSignal,
+  ): Promise<SubmitProcedureResponse> {
+    const payload = stripUndefined({
+      revision: req.revision,
+    });
+    return this._request<SubmitProcedureResponse>(
+      "POST",
+      `/procedures/${encodePathSegment(procedureId)}/submit`,
+      { body: payload, signal },
+    );
+  }
+
+  /** POST /api/v1/procedures/{procedure_id}/test-input */
+  async testProcedureInput(
+    procedureId: string,
+    req: TestProcedureInputRequest,
+    signal?: AbortSignal,
+  ): Promise<ProcedureSingleSimResult> {
+    const payload = stripUndefined({
+      revision: req.revision,
+      input: req.input,
+      simulate_decision: req.simulate_decision,
+      simulate_drift: req.simulate_drift,
+      simulate_outbox_failure: req.simulate_outbox_failure,
+      fixtures_override: req.fixtures_override,
+      authority_grant: req.authority_grant,
+    });
+    const res = await this._request<ProcedureSingleSimResult | TestProcedureInputResponse>(
+      "POST",
+      `/procedures/${encodePathSegment(procedureId)}/test-input`,
+      {
+        body: payload,
+        signal,
+        timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 120_000) : this.timeoutMs,
+      },
+    );
+    return "simulation_run" in res && res.simulation_run ? res.simulation_run : (res as ProcedureSingleSimResult);
+  }
+
+  /** POST /api/v1/procedures/{procedure_id}/test-cases */
+  async saveProcedureTestCase(
+    procedureId: string,
+    req: SaveProcedureTestCaseRequest,
+    signal?: AbortSignal,
+  ): Promise<SaveProcedureTestCaseResponse> {
+    const payload = stripUndefined({
+      name: req.name,
+      input: req.input,
+      expected_status: req.expected_status,
+      expected_decision: req.expected_decision,
+      simulate_decision: req.simulate_decision,
+      simulate_drift: req.simulate_drift,
+    });
+    return this._request<SaveProcedureTestCaseResponse>(
+      "POST",
+      `/procedures/${encodePathSegment(procedureId)}/test-cases`,
+      { body: payload, signal },
+    );
+  }
+
+  /** POST /api/v1/procedures/{procedure_id}/approve */
+  async approveProcedure(
+    procedureId: string,
+    req: ApproveProcedureRequest,
+    signal?: AbortSignal,
+  ): Promise<ApproveProcedureResponse> {
+    const payload = stripUndefined({
+      action: req.action,
+      revision: req.revision,
+      note: req.note,
+      authorized_capabilities: req.authorized_capabilities,
+    });
+    return this._request<ApproveProcedureResponse>(
+      "POST",
+      `/procedures/${encodePathSegment(procedureId)}/approve`,
+      { body: payload, signal },
+    );
+  }
+
+  /** PUT /api/v1/procedures/{procedure_id}/policy */
+  async updateProcedurePolicy(
+    procedureId: string,
+    req: UpdateProcedurePolicyRequest,
+    signal?: AbortSignal,
+  ): Promise<ProcedureRecord> {
+    const payload = stripUndefined({
+      status: req.status,
+      auto_approve_max: req.auto_approve_max,
+      policy_field: req.policy_field,
+      daily_value_cap: req.daily_value_cap,
+      max_pending_approvals: req.max_pending_approvals,
+      rate_limit_per_hour: req.rate_limit_per_hour,
+      concurrency_limit: req.concurrency_limit,
+      concurrency_key: req.concurrency_key,
+      max_phase_duration_secs: req.max_phase_duration_secs,
+      approval_timeout_secs: req.approval_timeout_secs,
+      require_approval_always: req.require_approval_always,
+      allowed_caller_key_ids: req.allowed_caller_key_ids,
+    });
+    const res = await this._request<ProcedureRecord | UpdateProcedurePolicyResponse>(
+      "PUT",
+      `/procedures/${encodePathSegment(procedureId)}/policy`,
+      { body: payload, signal },
+    );
+    return "procedure" in res && res.procedure ? res.procedure : (res as ProcedureRecord);
+  }
+
+  /** POST /api/v1/procedures/{procedure_id}/invoke */
+  async invokeProcedure(
+    procedureId: string,
+    req: InvokeProcedureRequest,
+    signal?: AbortSignal,
+  ): Promise<ProcedureInvocationRecord> {
+    const idempotencyKey = req.idempotency_key ?? req.idempotencyKey;
+    const grantId = req.grant_id ?? req.grantId;
+    const payload = stripUndefined({
+      input: req.input,
+      revision: req.revision,
+      idempotency_key: idempotencyKey,
+      grant_id: grantId,
+    });
+    const headers = idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined;
+    const res = await this._request<ProcedureInvocationRecord | ProcedureInvocationEnvelope>(
+      "POST",
+      `/procedures/${encodePathSegment(procedureId)}/invoke`,
+      {
+        body: payload,
+        headers,
+        signal,
+        timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 120_000) : this.timeoutMs,
+      },
+    );
+    return "invocation" in res && res.invocation ? res.invocation : (res as ProcedureInvocationRecord);
+  }
+
+  /** GET /api/v1/procedures/{procedure_id}/invocations */
+  async listProcedureInvocations(
+    procedureId: string,
+    query: ListProcedureInvocationsQuery = {},
+    signal?: AbortSignal,
+  ): Promise<ProcedureInvocationRecord[]> {
+    const data = await this._request<ProcedureInvocationRecord[] | ListProcedureInvocationsResponse>(
+      "GET",
+      `/procedures/${encodePathSegment(procedureId)}/invocations`,
+      {
+        query: {
+          status: query.status,
+          limit: query.limit,
+        },
+        signal,
+        retry: true,
+      },
+    );
+    return Array.isArray(data) ? data : (data?.invocations ?? []);
+  }
+
+  /** GET /api/v1/procedures/{procedure_id}/invocations/{invocation_id} */
+  async getProcedureInvocation(
+    procedureId: string,
+    invocationId: string,
+    signal?: AbortSignal,
+  ): Promise<ProcedureInvocationRecord> {
+    const res = await this._request<ProcedureInvocationRecord | ProcedureInvocationEnvelope>(
+      "GET",
+      `/procedures/${encodePathSegment(procedureId)}/invocations/${encodePathSegment(invocationId)}`,
+      { signal, retry: true },
+    );
+    return "invocation" in res && res.invocation ? res.invocation : (res as ProcedureInvocationRecord);
+  }
+
+  /** POST /api/v1/procedures/{procedure_id}/invocations/{invocation_id}/decide */
+  async decideProcedureApproval(
+    procedureId: string,
+    invocationId: string,
+    req: DecideProcedureApprovalRequest,
+    signal?: AbortSignal,
+  ): Promise<ProcedureInvocationRecord> {
+    const payload = stripUndefined({
+      decision: req.decision,
+      note: req.note,
+    });
+    const res = await this._request<ProcedureInvocationRecord | ProcedureInvocationEnvelope>(
+      "POST",
+      `/procedures/${encodePathSegment(procedureId)}/invocations/${encodePathSegment(invocationId)}/decide`,
+      {
+        body: payload,
+        signal,
+        timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 120_000) : this.timeoutMs,
+      },
+    );
+    return "invocation" in res && res.invocation ? res.invocation : (res as ProcedureInvocationRecord);
+  }
+
+  /** POST /api/v1/procedures/{procedure_id}/invocations/{invocation_id}/action */
+  async actOnProcedureInvocation(
+    procedureId: string,
+    invocationId: string,
+    req: ActOnProcedureInvocationRequest,
+    signal?: AbortSignal,
+  ): Promise<ProcedureInvocationRecord> {
+    const payload = stripUndefined({
+      action: req.action,
+      note: req.note,
+    });
+    const res = await this._request<ProcedureInvocationRecord | ProcedureInvocationEnvelope>(
+      "POST",
+      `/procedures/${encodePathSegment(procedureId)}/invocations/${encodePathSegment(invocationId)}/action`,
+      {
+        body: payload,
+        signal,
+        timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 120_000) : this.timeoutMs,
+      },
+    );
+    return "invocation" in res && res.invocation ? res.invocation : (res as ProcedureInvocationRecord);
+  }
+
+  // -------------------------------------------------------------------------
+  // Event-Bound Authority
+  // -------------------------------------------------------------------------
+
+  /** GET /api/v1/authority/sources */
+  async listAuthoritySources(signal?: AbortSignal): Promise<AuthoritySourceView[]> {
+    const data = await this._request<AuthoritySourceView[] | ListAuthoritySourcesResponse>(
+      "GET",
+      "/authority/sources",
+      { signal, retry: true },
+    );
+    return Array.isArray(data) ? data : (data?.sources ?? []);
+  }
+
+  /** POST /api/v1/authority/sources */
+  async createAuthoritySource(
+    req: CreateAuthoritySourceRequest,
+    signal?: AbortSignal,
+  ): Promise<AuthoritySourceView> {
+    const payload = stripUndefined({
+      slug: req.slug,
+      name: req.name,
+      description: req.description,
+      ingest_mode: req.ingest_mode,
+      authority_namespace: req.authority_namespace,
+      allowed_procedures: req.allowed_procedures,
+      event_type_field: req.event_type_field,
+      allowed_event_types: req.allowed_event_types,
+      event_id_pointer: req.event_id_pointer,
+      business_operation_id_pointer: req.business_operation_id_pointer,
+      facts_schema: req.facts_schema,
+      default_ttl_secs: req.default_ttl_secs,
+      max_mints_per_hour: req.max_mints_per_hour,
+      max_active_grants: req.max_active_grants,
+      signing_secret: req.signing_secret,
+    });
+    const res = await this._request<AuthoritySourceView | { source: AuthoritySourceView }>(
+      "POST",
+      "/authority/sources",
+      { body: payload, signal },
+    );
+    return "source" in res && res.source ? res.source : (res as AuthoritySourceView);
+  }
+
+  /** GET /api/v1/authority/sources/{source_id} */
+  async getAuthoritySource(
+    sourceId: string,
+    signal?: AbortSignal,
+  ): Promise<GetAuthoritySourceResponse> {
+    return this._request<GetAuthoritySourceResponse>(
+      "GET",
+      `/authority/sources/${encodePathSegment(sourceId)}`,
+      { signal, retry: true },
+    );
+  }
+
+  /** PUT /api/v1/authority/sources/{source_id} */
+  async updateAuthoritySource(
+    sourceId: string,
+    req: UpdateAuthoritySourceRequest,
+    signal?: AbortSignal,
+  ): Promise<AuthoritySourceView> {
+    const payload = stripUndefined({
+      name: req.name,
+      description: req.description,
+      status: req.status,
+      allowed_procedures: req.allowed_procedures,
+      event_type_field: req.event_type_field,
+      allowed_event_types: req.allowed_event_types,
+      event_id_pointer: req.event_id_pointer,
+      business_operation_id_pointer: req.business_operation_id_pointer,
+      facts_schema: req.facts_schema,
+      default_ttl_secs: req.default_ttl_secs,
+      max_mints_per_hour: req.max_mints_per_hour,
+      max_active_grants: req.max_active_grants,
+    });
+    const res = await this._request<AuthoritySourceView | { source: AuthoritySourceView }>(
+      "PUT",
+      `/authority/sources/${encodePathSegment(sourceId)}`,
+      { body: payload, signal },
+    );
+    return "source" in res && res.source ? res.source : (res as AuthoritySourceView);
+  }
+
+  /** POST /api/v1/authority/sources/{source_id}/rotate-secret */
+  async rotateAuthoritySourceSecret(
+    sourceId: string,
+    req: RotateAuthoritySecretRequest = {},
+    signal?: AbortSignal,
+  ): Promise<AuthoritySourceView> {
+    const payload = stripUndefined({
+      signing_secret: req.signing_secret,
+      grace_period_secs: req.grace_period_secs,
+    });
+    const res = await this._request<AuthoritySourceView | { source: AuthoritySourceView }>(
+      "POST",
+      `/authority/sources/${encodePathSegment(sourceId)}/rotate-secret`,
+      { body: payload, signal },
+    );
+    return "source" in res && res.source ? res.source : (res as AuthoritySourceView);
+  }
+
+  /** POST /api/v1/authority/sources/{source_id}/test-extract */
+  async testAuthoritySourceExtract(
+    sourceId: string,
+    req: TestAuthorityExtractRequest,
+    signal?: AbortSignal,
+  ): Promise<TestAuthorityExtractResponse> {
+    const payload = stripUndefined({
+      payload: req.payload,
+      webhook_id: req.webhook_id,
+    });
+    return this._request<TestAuthorityExtractResponse>(
+      "POST",
+      `/authority/sources/${encodePathSegment(sourceId)}/test-extract`,
+      { body: payload, signal },
+    );
+  }
+
+  /** POST /api/v1/authority/sources/{source_id}/events */
+  async mintAuthorityEvent(
+    sourceId: string,
+    req: MintAuthorityEventRequest,
+    signal?: AbortSignal,
+  ): Promise<MintAuthorityEventResponse> {
+    return this._request<MintAuthorityEventResponse>(
+      "POST",
+      `/authority/sources/${encodePathSegment(sourceId)}/events`,
+      { body: { payload: req.payload }, signal },
+    );
+  }
+
+  /** GET /api/v1/authority/grants */
+  async listAuthorityGrants(
+    query: ListAuthorityGrantsQuery = {},
+    signal?: AbortSignal,
+  ): Promise<AuthorityGrantView[]> {
+    const data = await this._request<AuthorityGrantView[] | ListAuthorityGrantsResponse>(
+      "GET",
+      "/authority/grants",
+      {
+        query: {
+          source_id: query.source_id,
+          procedure_id: query.procedure_id,
+          status: query.status,
+          limit: query.limit,
+        },
+        signal,
+        retry: true,
+      },
+    );
+    return Array.isArray(data) ? data : (data?.grants ?? []);
+  }
+
+  /** GET /api/v1/authority/grants/{grant_id} */
+  async getAuthorityGrant(
+    grantId: string,
+    signal?: AbortSignal,
+  ): Promise<GetAuthorityGrantResponse> {
+    return this._request<GetAuthorityGrantResponse>(
+      "GET",
+      `/authority/grants/${encodePathSegment(grantId)}`,
+      { signal, retry: true },
+    );
+  }
+
+  /** POST /api/v1/authority/grants/{grant_id}/revoke */
+  async revokeAuthorityGrant(
+    grantId: string,
+    req: RevokeAuthorityGrantRequest = {},
+    signal?: AbortSignal,
+  ): Promise<RevokeAuthorityGrantResponse> {
+    const payload = stripUndefined({
+      reason: req.reason,
+    });
+    return this._request<RevokeAuthorityGrantResponse>(
+      "POST",
+      `/authority/grants/${encodePathSegment(grantId)}/revoke`,
+      { body: payload, signal },
+    );
+  }
+
+  /** POST /api/v1/authority/grants/{grant_id}/reconcile */
+  async reconcileAuthorityGrant(
+    grantId: string,
+    req: ReconcileAuthorityGrantRequest,
+    signal?: AbortSignal,
+  ): Promise<ReconcileAuthorityGrantResponse> {
+    return this._request<ReconcileAuthorityGrantResponse>(
+      "POST",
+      `/authority/grants/${encodePathSegment(grantId)}/reconcile`,
+      {
+        body: {
+          action: req.action,
+          note: req.note,
+        },
+        signal,
+      },
+    );
   }
 }
 
