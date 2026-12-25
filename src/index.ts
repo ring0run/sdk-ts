@@ -4056,7 +4056,7 @@ function encodeBase64(data: Uint8Array | ArrayBuffer): string {
   return btoa(binary);
 }
 
-const DEFAULT_USER_AGENT = "ring0-sdk-ts/0.12.0"; // x-release-please-version
+const DEFAULT_USER_AGENT = "ring0-sdk-ts/0.13.0"; // x-release-please-version
 const RETRYABLE_SERVER_STATUS = new Set([502, 503, 504]);
 const DEFAULT_MAX_RETRY_DELAY_MS = 60_000;
 const TRACEPARENT_RE = /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/;
