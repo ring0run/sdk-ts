@@ -20,6 +20,7 @@ export type DesktopRecordTarget = "desktop" | "browser";
 export type SandboxMetricsRange = "1h" | "24h" | "7d";
 export type GitHubActionsScope = "repo" | "org";
 export type ApiKeyAutoScopeMode = "static" | "learning" | "locked";
+export type SandboxConflictPolicy = "error" | "return_existing" | "wake_or_return";
 
 export interface CredentialRule {
   domain: string;
@@ -30,6 +31,24 @@ export interface CredentialRule {
   secret_ref: string;
   forward_url?: string;
   attach_oidc_token?: boolean;
+  /** Substitute placeholder inside bounded JSON request bodies (Content-Length capped at 1 MiB). */
+  inject_in_json_body?: boolean;
+}
+
+export type L7RuleAction = "allow" | "deny";
+
+export interface L7Rule {
+  id?: string;
+  action: L7RuleAction;
+  domain: string;
+  methods?: string[];
+  negate_methods?: boolean;
+  path_prefix?: string;
+  path_regex?: string;
+  query_match?: Record<string, string>;
+  header_match?: Record<string, string>;
+  deny_status?: number;
+  deny_reason?: string;
 }
 
 export interface BudgetRule {
@@ -275,11 +294,117 @@ export interface VcrEntry {
   latency_ms?: number;
 }
 
+export interface UpstreamProxyConfig {
+  url: string;
+  username?: string;
+  password?: string;
+  auth_secret_ref?: string | null;
+  bypass_domains?: string[];
+  attach_sandbox_id_header?: boolean;
+}
+
+export interface TestUpstreamProxyRequest {
+  upstream_proxy?: UpstreamProxyConfig;
+  timeout_secs?: number;
+}
+
+export interface TestUpstreamProxyResponse {
+  ok: boolean;
+  scheme: string;
+  host: string;
+  port: number;
+  resolved_ip: string;
+  latency_ms: number;
+  tls_verified: boolean;
+  auth_tested: boolean;
+}
+
+export interface MintSandboxOidcTokenRequest {
+  audience: string;
+  ttl_secs?: number;
+  grant_id?: string;
+}
+
+export interface MintSandboxOidcTokenResponse {
+  token: string;
+  issuer: string;
+  subject: string;
+  audience: string;
+  kid: string;
+  alg: string;
+  execution_id: string;
+  expires_at_unix: number;
+  jwks_uri: string;
+}
+
+export interface OidcPublicJwk {
+  kty: string;
+  use?: string;
+  alg?: string;
+  kid: string;
+  crv?: string;
+  x?: string;
+  y?: string;
+  n?: string;
+  e?: string;
+}
+
+export interface OidcJwksResponse {
+  keys: OidcPublicJwk[];
+}
+
+export interface OidcTrustBinding {
+  id: string;
+  org_id: string;
+  name: string;
+  issuer: string;
+  audience: string;
+  jwks_uri?: string | null;
+  subject_pattern?: string | null;
+  claim_match: Record<string, string>;
+  granted_scopes: string[];
+  max_ttl_secs: number;
+  enabled: boolean;
+  created_at_unix: number;
+  last_used_at_unix?: number | null;
+}
+
+export interface CreateOidcTrustBindingRequest {
+  name: string;
+  issuer: string;
+  audience: string;
+  jwks_uri?: string;
+  subject_pattern?: string;
+  claim_match?: Record<string, string>;
+  granted_scopes: string[];
+  max_ttl_secs?: number;
+}
+
+export interface OidcTokenExchangeRequest {
+  binding_id: string;
+  token: string;
+  ttl_secs?: number;
+}
+
+export interface OidcTokenExchangeResponse {
+  access_token: string;
+  token_type: string;
+  expires_in: number;
+  expires_at_unix: number;
+  org_id: string;
+  binding_id: string;
+  binding_name: string;
+  issuer: string;
+  subject: string;
+  scopes: string[];
+}
+
 export interface NetworkPolicy {
   outbound?: OutboundMode;
   inbound?: InboundMode;
   allow_domains?: string[];
   credentials?: CredentialRule[];
+  l7_rules?: L7Rule[];
   budgets?: BudgetRule[];
   approvals?: ApprovalRule[];
   git_rules?: GitPushRule[];
@@ -298,6 +423,7 @@ export interface NetworkPolicy {
   doom_loop_guard?: DoomLoopGuard | null;
   vcr?: EgressVcrPolicy | null;
   dlp?: EgressDlpPolicy | null;
+  upstream_proxy?: UpstreamProxyConfig | null;
 }
 
 export interface ObservedDomainEntry {
@@ -427,6 +553,19 @@ export type RunState =
   | "failed"
   | "host_lost";
 
+export interface SandboxSecretAttachObject {
+  /** Vault secret name in the active organization. */
+  name: string;
+  /** Optional guest environment variable name (defaults to secret name with hyphens replaced by underscores). */
+  env?: string;
+  /** Optional outbound HTTP header name (omitted matches standard authentication headers). */
+  header?: string;
+  /** Optional subset of the vault secret's allowed_domains (broadening is rejected by the API). */
+  domains?: string[];
+}
+
+export type SandboxSecretAttachSpec = string | SandboxSecretAttachObject;
+
 export interface CreateSandboxRequest {
   name?: string;
   size?: SandboxSize;
@@ -439,25 +578,202 @@ export interface CreateSandboxRequest {
   idle_hibernate_secs?: number;
   hard_ttl_secs?: number;
   ttl_action?: TtlAction;
+  pre_hibernate_grace_secs?: number;
+  pre_delete_grace_secs?: number;
   env_vars?: Record<string, string>;
+  /** Optional org vault secrets to attach server-side with random 256-bit guest placeholders. */
+  secrets?: SandboxSecretAttachSpec[];
   secret_files?: SecretFileSpec[];
   setup_script?: string;
   ssh_authorized_keys?: string[];
   network_policy?: NetworkPolicy;
   max_llm_spend_usd?: number;
+  max_compute_cost_usd?: number;
+  compute_cost_action?: "hibernate" | "stop";
   vlan?: string;
   volumes?: VolumeMountSpec[];
   rewind_buffer_size?: number;
   auto_checkpoint_on_exec?: boolean;
+  /** Zero-retention ephemeral mode: auto-destroys on stop or idle timeout and skips persistent storage quotas. */
+  ephemeral?: boolean;
+  /** Optional per-org unique sandbox slug ([a-zA-Z0-9._-]{1,64}) for idempotent named lookup. */
+  external_id?: string;
+  /** Conflict policy when external_id already exists in the org. */
+  on_conflict?: SandboxConflictPolicy;
+  /** Optional advance warning lead time in seconds before hard_ttl_secs or idle_hibernate_secs triggers a webhook. */
+  ttl_warning_secs?: number;
+  /** Optional indexed key-value labels (up to 32 entries) for filtering and cost attribution. */
+  labels?: Record<string, string>;
   /** Caller-generated idempotency key (sent via `Idempotency-Key` header; 24h retention). */
   idempotency_key?: string;
 }
+
+export interface PutNamedSandboxRequest extends Omit<CreateSandboxRequest, "on_conflict" | "idempotency_key"> {
+  /** Automatically hot-wake an existing hibernated sandbox (default: true). */
+  auto_wake?: boolean;
+}
+
+export interface NamedSandboxResult {
+  sandbox: Sandbox;
+  created: boolean;
+  woken: boolean;
+  wake_ms: number;
+}
+
+export interface OtelExporterConfig {
+  configured: boolean;
+  enabled: boolean;
+  endpoint_url: string;
+  header_keys: string[];
+  headers_preview: Record<string, string>;
+  auth_secret_ref?: string | null;
+  include_events: string[];
+  available_events: string[];
+  plan_eligible: boolean;
+  exported_count: number;
+  dropped_count: number;
+  last_exported_at?: string | null;
+  last_error?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface SetOtelConfigRequest {
+  enabled: boolean;
+  endpoint_url: string;
+  headers?: Record<string, string>;
+  auth_secret_ref?: string | null;
+  include_events?: string[];
+}
+
+export interface DeleteOtelConfigResponse {
+  deleted: boolean;
+}
+
+export interface OtelTestResult {
+  delivered: boolean;
+  endpoint_url: string;
+  http_status?: number | null;
+  latency_ms: number;
+  trace_id: string;
+  span_id: string;
+  error?: string | null;
+}
+
+export interface ParsedTraceparent {
+  version: "00";
+  traceId: string;
+  spanId: string;
+  traceFlags: string;
+}
+
+export interface Ring0SpanRecord {
+  name: string;
+  traceId: string;
+  spanId: string;
+  parentSpanId?: string;
+  traceparent: string;
+  startTimeMs: number;
+  endTimeMs: number;
+  attributes: Record<string, string | number | boolean>;
+  status: "ok" | "error";
+  error?: string;
+}
+
+export interface Ring0OtelSpanLike {
+  setAttribute?(key: string, value: string | number | boolean): unknown;
+  setStatus?(status: { code: number; message?: string }): unknown;
+  recordException?(err: unknown): unknown;
+  spanContext?(): { traceId: string; spanId: string; traceFlags?: number };
+  end?(): void;
+}
+
+export interface Ring0OtelTracerLike {
+  startSpan?(
+    name: string,
+    options?: { attributes?: Record<string, string | number | boolean> },
+  ): Ring0OtelSpanLike;
+  onSpan?(span: Ring0SpanRecord): void;
+}
+
+export type Ring0TracerHook = Ring0OtelTracerLike | ((span: Ring0SpanRecord) => void);
 
 export interface UpdateSandboxRequest {
   name?: string;
   idle_hibernate_secs?: number;
   hard_ttl_secs?: number;
   ttl_action?: TtlAction;
+  max_compute_cost_usd?: number | null;
+  compute_cost_action?: "hibernate" | "stop";
+  pre_hibernate_grace_secs?: number;
+  pre_delete_grace_secs?: number;
+  ttl_warning_secs?: number;
+  /** Replaces the sandbox key-value labels when provided (pass `{}` to clear all labels). */
+  labels?: Record<string, string>;
+}
+
+export interface KeepAwakeLease {
+  sandbox_id: string;
+  active: boolean;
+  keep_awake_until_unix?: number | null;
+  remaining_secs: number;
+  duration_secs?: number;
+}
+
+export interface SandboxTimelineEvent {
+  id: string;
+  org_id?: string;
+  sandbox_id: string;
+  event_type: string;
+  state: string;
+  reason?: string | null;
+  cost_nanodollars: number;
+  cost_usd: number;
+  billed_running_secs: number;
+  details?: Record<string, unknown>;
+  ts_unix: number;
+  created_at: string;
+}
+
+export interface SandboxTimelineQuery {
+  since?: number;
+  until?: number;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface SandboxTimelineResponse {
+  sandbox_id: string;
+  termination_reason?: string | null;
+  boot_failure_tail?: string | null;
+  events: SandboxTimelineEvent[];
+  total: number;
+  limit: number;
+  has_more: boolean;
+  next_cursor?: string | null;
+}
+
+export interface DocsAskRequest {
+  query: string;
+  limit?: number;
+}
+
+export interface DocsAskResultItem {
+  title: string;
+  section: string;
+  score: number;
+  snippet: string;
+  canonical_url: string;
+  markdown_url: string;
+  source: string;
+}
+
+export interface DocsAskResponse {
+  query: string;
+  answer: string;
+  results: DocsAskResultItem[];
+  index_sections: number;
+  llms_full_url: string;
 }
 
 export interface ResizeSandboxRequest {
@@ -484,6 +800,14 @@ export interface ListSandboxesOptions {
   size?: SandboxSize | string;
   /** Filter sandboxes by case-insensitive substring match against sandbox name (max 128 chars). */
   name?: string;
+  /** Filter sandboxes by exact `key:value` label match (single string or array of `key:value` strings). */
+  label?: string | string[];
+  /** Convenience map of key-value label filters (converted to repeated `label=key:value` query params). */
+  labels?: Record<string, string>;
+  /** Filter sandboxes carrying this label key (combined with `label_value` for exact match). */
+  label_key?: string;
+  /** Exact label value paired with `label_key`. */
+  label_value?: string;
   /** Maximum number of matching sandboxes to return (1 to 500). */
   limit?: number;
   /** Number of matching sandboxes to skip before returning results. */
@@ -511,6 +835,8 @@ export interface Sandbox {
   idle_hibernate_secs: number;
   hard_ttl_secs: number;
   ttl_action?: TtlAction;
+  pre_hibernate_grace_secs?: number;
+  pre_delete_grace_secs?: number;
   cost_usd?: number;
   network_policy?: NetworkPolicy | null;
   vlan_id?: string | null;
@@ -522,6 +848,16 @@ export interface Sandbox {
   auto_checkpoint_on_exec?: boolean;
   doom_loop_status?: DoomLoopStatus | null;
   deletion_protection?: boolean;
+  max_compute_cost_usd?: number | null;
+  compute_cost_action?: "hibernate" | "stop" | null;
+  keep_awake_until_unix?: number | null;
+  termination_reason?: string | null;
+  boot_failure_tail?: string | null;
+  ephemeral?: boolean;
+  external_id?: string | null;
+  ttl_warning_secs?: number | null;
+  labels?: Record<string, string>;
+  preview_ports?: PreviewPortView[];
   last_state_change_unix: number;
   created_at: string;
 }
@@ -568,6 +904,116 @@ export interface SandboxMetricsResponse {
   latest: SandboxMetricSample | null;
 }
 
+export type RightSizingRecommendation =
+  | "downsize"
+  | "optimal"
+  | "upsize"
+  | "insufficient_data";
+
+export interface ResourceTelemetrySummary {
+  sample_count: number;
+  sample_duration_secs: number;
+  avg_cpu_pct: number;
+  p95_cpu_pct: number;
+  peak_cpu_pct: number;
+  avg_ram_mib: number;
+  p95_ram_mib: number;
+  peak_ram_mib: number;
+  ram_total_mib: number;
+  p95_ram_pct: number;
+  peak_ram_pct: number;
+  oom_kills: number;
+  first_sampled_at?: number | null;
+  last_sampled_at?: number | null;
+}
+
+export interface RightSizingTierSpec {
+  size: SandboxSize;
+  vcpus: number;
+  memory_mib: number;
+  disk_gib: number;
+  hourly_usd: number;
+  monthly_usd: number;
+}
+
+export interface RightSizingResizeAction {
+  method: string;
+  path: string;
+  target_size: SandboxSize;
+  cli_command: string;
+}
+
+export interface RightSizingAdvice {
+  target_kind: string;
+  target_id: string;
+  range?: string | null;
+  recommendation: RightSizingRecommendation;
+  confidence: string;
+  current_size: SandboxSize;
+  recommended_size: SandboxSize;
+  current_spec: RightSizingTierSpec;
+  recommended_spec: RightSizingTierSpec;
+  plan_allows_recommended: boolean;
+  min_samples_required: number;
+  telemetry: ResourceTelemetrySummary;
+  estimated_hourly_savings_usd: number;
+  estimated_monthly_savings_usd: number;
+  estimated_hourly_cost_delta_usd: number;
+  estimated_monthly_cost_delta_usd: number;
+  savings_pct: number;
+  vcpu_delta: number;
+  memory_mib_delta: number;
+  per_job_estimated_savings_usd?: number | null;
+  reasons: string[];
+  resize_action?: RightSizingResizeAction | null;
+  gha_label_hint?: string | null;
+}
+
+export interface DebugGhaJobRequest {
+  name?: string;
+  size?: SandboxSize;
+  ttl_secs?: number;
+  network_policy?: NetworkPolicy;
+  include_snapshot?: boolean;
+  race_count?: number;
+}
+
+export interface GhaJobVerificationInfo {
+  repo_full_name: string;
+  github_job_id: number;
+  github_run_id?: number | null;
+  head_sha?: string | null;
+  head_branch?: string | null;
+  github_html_url?: string | null;
+  rerun_failed_jobs_api_path?: string | null;
+  rerun_failed_jobs_cli_hint?: string | null;
+  poll_job_api_path: string;
+}
+
+export interface DebugGhaJobResponse {
+  sandbox: Sandbox;
+  sandboxes: Sandbox[];
+  job_id: string;
+  github_job_id: number;
+  github_run_id?: number | null;
+  repo_full_name: string;
+  head_sha?: string | null;
+  head_branch?: string | null;
+  workflow_name?: string | null;
+  job_name?: string | null;
+  size: SandboxSize;
+  ttl_secs: number;
+  race_count: number;
+  secret_free: boolean;
+  snapshot_used?: string | null;
+  debug_artifact_id?: string | null;
+  debug_receipt_id?: string | null;
+  debug_metadata_path: string;
+  repro_script_path: string;
+  ssh_command?: string | null;
+  verification: GhaJobVerificationInfo;
+}
+
 export interface HibernateRequest {
   archive?: boolean;
   upload_to_r2?: boolean;
@@ -583,12 +1029,14 @@ export interface HibernateResponse {
 
 export interface WakeRequest {
   reason?: WakeReason;
+  reboot?: boolean;
 }
 
 export interface WakeResponse {
   sandbox: Sandbox;
   wake_ms: number;
   generation: number;
+  rebooted?: boolean;
 }
 
 export interface ForkRequest {
@@ -596,6 +1044,10 @@ export interface ForkRequest {
   mode?: ForkMode;
   network_policy?: NetworkPolicy;
   from_checkpoint_id?: string;
+  /** Zero-retention ephemeral mode for the forked child (default: false; promotes ephemeral source when false). */
+  ephemeral?: boolean;
+  /** Optional key-value label overrides merged onto inherited source sandbox labels. */
+  labels?: Record<string, string>;
   /** Caller-generated idempotency key (sent via `Idempotency-Key` header; 24h retention). */
   idempotency_key?: string;
 }
@@ -607,6 +1059,7 @@ export interface StopRequest {
 export interface StopResponse {
   sandbox: Sandbox;
   snapshot_id: string;
+  destroyed?: boolean;
 }
 
 export interface ExecRequest {
@@ -628,8 +1081,17 @@ export interface StartRunRequest {
   max_output_bytes?: number;
   freeze_on_failure?: boolean;
   freeze_ttl_hours?: number;
+  /** Optional HTTPS webhook URL invoked when the run exits (`run.completed` / `run.failed`). */
+  callback_url?: string;
+  /** Optional HMAC signing secret or `vault:<name>` reference for `callback_url`. */
+  callback_secret?: string;
   /** Caller-generated idempotency key (sent via `Idempotency-Key` header; 24h retention). */
   idempotency_key?: string;
+}
+
+export interface WaitRunOptions {
+  /** Maximum seconds to block waiting for run completion (1..=120, default 30). */
+  timeout_secs?: number;
 }
 
 export interface RunStatus {
@@ -653,6 +1115,7 @@ export interface RunStatus {
   freeze_ttl_hours?: number;
   debug_receipt_id?: string | null;
   debug_artifact_id?: string | null;
+  callback_url?: string | null;
 }
 
 export interface RunOutputChunk {
@@ -697,6 +1160,57 @@ export interface PreviewTokenResponse {
   token: string;
   url: string;
   expires_at_unix: number;
+}
+
+export type PreviewPortAuthMode = "private" | "password" | "key" | "public_webhook";
+
+export interface PreviewPortPolicyInput {
+  port: number;
+  auth_mode: PreviewPortAuthMode;
+  password?: string;
+  key?: string;
+  rotate_key?: boolean;
+  webhook_signature_header?: string;
+  webhook_signature_prefix?: string;
+  webhook_secret_ref?: string;
+  label?: string;
+}
+
+export interface PreviewPortView {
+  port: number;
+  auth_mode: PreviewPortAuthMode;
+  has_password: boolean;
+  has_key: boolean;
+  key_prefix?: string;
+  webhook_signature_header?: string;
+  webhook_signature_prefix?: string;
+  webhook_secret_ref?: string;
+  label?: string;
+  preview_url: string;
+  updated_at_unix: number;
+}
+
+export interface CreatedPreviewPortKey {
+  port: number;
+  key: string;
+  key_prefix: string;
+}
+
+export interface PreviewPortsResponse {
+  sandbox_id: string;
+  preview_ports: PreviewPortView[];
+}
+
+export interface SetPreviewPortsResponse {
+  sandbox_id: string;
+  preview_ports: PreviewPortView[];
+  created_keys: CreatedPreviewPortKey[];
+}
+
+export interface DeletePreviewPortResponse {
+  sandbox_id: string;
+  deleted_port: number;
+  preview_ports: PreviewPortView[];
 }
 
 export interface ExecResponse {
@@ -861,15 +1375,130 @@ export interface DesktopScreenshotResponse {
   image_base64: string;
 }
 
+export type DesktopInputTarget = "desktop" | "browser";
+
+export type DesktopModifier =
+  | "ctrl"
+  | "alt"
+  | "shift"
+  | "super"
+  | "cmd"
+  | (string & {});
+
 export type DesktopInputAction =
-  | { action: "mouse_move"; x: number; y: number }
-  | { action: "mouse_click"; x: number; y: number; button?: number; count?: number }
-  | { action: "type_text"; text: string }
-  | { action: "key_press"; key: string }
-  | { action: "scroll"; x: number; y: number; delta_y: number };
+  | { action: "mouse_move"; x: number; y: number; target?: DesktopInputTarget }
+  | {
+      action: "mouse_click";
+      x: number;
+      y: number;
+      button?: number;
+      count?: number;
+      modifiers?: DesktopModifier[];
+      target?: DesktopInputTarget;
+    }
+  | {
+      action: "double_click";
+      x: number;
+      y: number;
+      button?: number;
+      modifiers?: DesktopModifier[];
+      target?: DesktopInputTarget;
+    }
+  | {
+      action: "mouse_down";
+      x?: number;
+      y?: number;
+      button?: number;
+      target?: DesktopInputTarget;
+    }
+  | {
+      action: "mouse_up";
+      x?: number;
+      y?: number;
+      button?: number;
+      target?: DesktopInputTarget;
+    }
+  | {
+      action: "mouse_drag";
+      x: number;
+      y: number;
+      end_x: number;
+      end_y: number;
+      button?: number;
+      steps?: number;
+      modifiers?: DesktopModifier[];
+      target?: DesktopInputTarget;
+    }
+  | { action: "type_text"; text: string; target?: DesktopInputTarget }
+  | { action: "key_press"; key: string; target?: DesktopInputTarget }
+  | { action: "key_down"; key: string; target?: DesktopInputTarget }
+  | { action: "key_up"; key: string; target?: DesktopInputTarget }
+  | {
+      action: "scroll";
+      x: number;
+      y: number;
+      delta_y?: number;
+      delta_x?: number;
+      modifiers?: DesktopModifier[];
+      target?: DesktopInputTarget;
+    };
+
+export interface DesktopMouseClickOptions {
+  x: number;
+  y: number;
+  button?: number;
+  count?: number;
+  modifiers?: DesktopModifier[];
+  target?: DesktopInputTarget;
+}
+
+export interface DesktopDoubleClickOptions {
+  x: number;
+  y: number;
+  button?: number;
+  modifiers?: DesktopModifier[];
+  target?: DesktopInputTarget;
+}
+
+export interface DesktopMouseHoldOptions {
+  x?: number;
+  y?: number;
+  button?: number;
+  target?: DesktopInputTarget;
+}
+
+export interface DesktopMouseDragOptions {
+  x: number;
+  y: number;
+  endX?: number;
+  endY?: number;
+  end_x?: number;
+  end_y?: number;
+  button?: number;
+  steps?: number;
+  modifiers?: DesktopModifier[];
+  target?: DesktopInputTarget;
+}
+
+export interface DesktopKeyHoldOptions {
+  target?: DesktopInputTarget;
+}
+
+export interface DesktopScrollOptions {
+  x: number;
+  y: number;
+  deltaY?: number;
+  deltaX?: number;
+  delta_y?: number;
+  delta_x?: number;
+  modifiers?: DesktopModifier[];
+  target?: DesktopInputTarget;
+}
 
 export interface DesktopInputResponse {
   duration_ms: number;
+  held_buttons?: number[];
+  held_keys?: string[];
 }
 
 export interface CreateSnapshotRequest {
@@ -916,6 +1545,105 @@ export interface SandboxUsage {
   running_secs: number;
   cost_usd: number;
   rate_usd_per_hr: number;
+  labels?: Record<string, string>;
+}
+
+export interface BillingUsageOptions {
+  /** Inclusive start timestamp (RFC 3339, YYYY-MM-DD, or unix seconds). Defaults to 30 days before `to`. */
+  from?: string | number;
+  /** Inclusive end timestamp (RFC 3339, YYYY-MM-DD, or unix seconds). Defaults to now. */
+  to?: string | number;
+  /** Aggregation dimension: `sandbox` (default), `size`, or `label:<key>`. */
+  group_by?: string;
+  /** Exact `key:value` label filter (single string or repeatable array). */
+  label?: string | string[];
+  /** Convenience map of exact key-value label filters. */
+  labels?: Record<string, string>;
+  /** Filter records carrying this label key (optionally paired with `label_value`). */
+  label_key?: string;
+  /** Exact label value paired with `label_key`. */
+  label_value?: string;
+  /** Restrict report to one sandbox ID (active or deleted). */
+  sandbox_id?: string;
+  /** Include destroyed sandboxes in totals and breakdowns (default: true). */
+  include_deleted?: boolean;
+  /** Maximum number of grouped rows to return (1 to 500; default: 50). */
+  limit?: number;
+}
+
+export interface SandboxUsageDetail {
+  sandbox_id: string;
+  org_id: string;
+  sandbox_name?: string | null;
+  size: SandboxSize;
+  region: string;
+  state: SandboxState | "destroyed" | string;
+  deleted: boolean;
+  labels: Record<string, string>;
+  created_at: string;
+  destroyed_at?: string | null;
+  updated_at: string;
+  running_secs: number;
+  compute_cost_nanodollars: number;
+  compute_cost_usd: number;
+  llm_spend_microdollars: number;
+  llm_cost_usd: number;
+  total_cost_usd: number;
+  llm_input_tokens: number;
+  llm_output_tokens: number;
+  llm_cache_read_tokens: number;
+  llm_requests: number;
+  llm_spend_by_model_usd: Record<string, number>;
+  retention_days: number;
+}
+
+export interface BillingUsageGroupRow {
+  key: string;
+  sandbox_count: number;
+  active_sandbox_count: number;
+  deleted_sandbox_count: number;
+  running_secs: number;
+  compute_cost_nanodollars: number;
+  compute_cost_usd: number;
+  llm_spend_microdollars: number;
+  llm_cost_usd: number;
+  total_cost_usd: number;
+  llm_input_tokens: number;
+  llm_output_tokens: number;
+  llm_cache_read_tokens: number;
+  sandbox_id?: string | null;
+  sandbox_name?: string | null;
+  size?: SandboxSize | null;
+  state?: string | null;
+  deleted?: boolean | null;
+  labels?: Record<string, string> | null;
+  created_at?: string | null;
+  destroyed_at?: string | null;
+}
+
+export interface BillingUsageReport {
+  org_id: string;
+  from: string;
+  to: string;
+  from_unix: number;
+  to_unix: number;
+  group_by: string;
+  retention_days: number;
+  sandbox_count: number;
+  active_sandbox_count: number;
+  deleted_sandbox_count: number;
+  total_running_secs: number;
+  total_compute_cost_nanodollars: number;
+  total_compute_cost_usd: number;
+  total_llm_spend_microdollars: number;
+  total_llm_cost_usd: number;
+  total_cost_usd: number;
+  total_llm_input_tokens: number;
+  total_llm_output_tokens: number;
+  total_llm_cache_read_tokens: number;
+  groups: BillingUsageGroupRow[];
+  top_spenders: SandboxUsageDetail[];
+  available_label_keys: string[];
 }
 
 export interface LedgerEntry {
@@ -1126,10 +1854,14 @@ export interface ApiKeyView {
   key?: string;
   plan?: string;
   scopes?: string[];
+  sandbox_ids?: string[] | null;
+  parent_key_id?: string | null;
+  attenuation_depth?: number;
   is_admin?: boolean;
   active?: boolean;
   created_at?: string;
   expires_at?: string | null;
+  expires_at_unix?: number | null;
   revoked_at?: string | null;
   last_used_at?: string | null;
   auto_scope_mode?: ApiKeyAutoScopeMode;
@@ -1143,14 +1875,55 @@ export interface ApiKeyView {
   last_denied_at?: string | null;
 }
 
+export interface ApiKeySelfView {
+  id: string;
+  org_id: string;
+  name: string;
+  key_prefix: string;
+  scopes: string[];
+  sandbox_ids?: string[] | null;
+  active: boolean;
+  created_at: string;
+  expires_at?: string | null;
+  expires_at_unix?: number | null;
+  parent_key_id?: string | null;
+  attenuation_depth: number;
+  auto_scope_status: ApiKeyAutoScopeMode;
+  auto_scope_mode?: ApiKeyAutoScopeMode;
+  auto_scope_window_days?: number | null;
+  auto_scope_started_at?: string | null;
+  auto_scope_lock_at?: string | null;
+  auto_scope_locked_at?: string | null;
+  observed_scopes?: string[];
+}
+
 export interface CreateApiKeyRequest {
   name: string;
   scopes?: string[];
+  sandbox_ids?: string[];
+  sandboxIds?: string[];
   org_id?: string;
   plan?: string;
   expires_in_days?: number;
   auto_scope_days?: number;
   include_admin_scopes?: boolean;
+}
+
+export type AttenuateTtlPreset = "15m" | "1h" | "24h";
+
+export interface AttenuateApiKeyRequest {
+  name?: string;
+  scopes?: string[];
+  sandbox_ids?: string[];
+  sandboxIds?: string[];
+  expires_in_secs?: number;
+  expiresInSecs?: number;
+  expires_in_days?: number;
+  expiresInDays?: number;
+  max_ttl_secs?: number;
+  maxTtlSecs?: number;
+  ttl_preset?: AttenuateTtlPreset;
+  ttlPreset?: AttenuateTtlPreset;
 }
 
 export interface UpdateApiKeyScopesRequest {
@@ -1478,6 +2251,7 @@ export interface StartRaceRequest {
   name?: string;
   mode?: ForkMode;
   labels?: string[];
+  sandbox_labels?: Record<string, string>;
   max_compute_cost_usd?: number;
   max_llm_spend_usd?: number;
   budgets?: BudgetRule[];
@@ -1792,6 +2566,7 @@ export interface CreateEvalRequest {
   network_policy?: NetworkPolicy;
   max_llm_spend_usd?: number;
   freeze_on_failure?: boolean;
+  labels?: Record<string, string>;
 }
 
 export interface EvalConfigRecord {
@@ -1807,6 +2582,7 @@ export interface EvalConfigRecord {
   max_concurrency: number;
   timeout_secs: number;
   freeze_on_failure: boolean;
+  labels?: Record<string, string>;
 }
 
 export type EvalTaskStatus =
@@ -2726,9 +3502,12 @@ export interface ListGhaJobsQuery {
 }
 
 export interface GitHubActionsJobDetail extends GitHubActionsJob {
+  head_sha?: string | null;
+  head_branch?: string | null;
   logs_excerpt?: string | null;
   integration?: GitHubActionsIntegration | null;
   timeline: AuditLogRecord[];
+  right_sizing?: RightSizingAdvice | null;
 }
 
 export interface CreateGitHubActionsIntegrationRequest {
@@ -3066,11 +3845,22 @@ export interface Ring0ClientOptions {
   apiUrl?: string;
   edgeUrl?: string;
   apiKey?: string;
+  /**
+   * Explicitly allow sending API keys over non-loopback plaintext `http://` URLs.
+   * Loopback hosts (`localhost`, `127.0.0.1`, `::1`) are always permitted for local testing.
+   */
+  allowInsecureHttp?: boolean;
   timeoutMs?: number;
   retryAttempts?: number;
   retryBaseMs?: number;
   maxRetryDelayMs?: number;
   fetch?: typeof globalThis.fetch;
+  /** Enable automatic W3C `traceparent` generation/propagation and client span reporting. */
+  otelEnabled?: boolean;
+  /** Explicit W3C `traceparent` header value or callback returning one for parent span stitching. */
+  traceparent?: string | (() => string | null | undefined);
+  /** Optional duck-typed OpenTelemetry Tracer or span callback receiving `ring0.sandbox_id` attributes. */
+  tracer?: Ring0TracerHook;
 }
 
 export interface Ring0ErrorDetails {
@@ -3080,12 +3870,13 @@ export interface Ring0ErrorDetails {
   method?: string;
   path?: string;
   retryAfterSecs?: number;
+  shouldRetry?: boolean;
   cause?: unknown;
 }
 
 interface InternalRequestOptions {
   body?: unknown;
-  query?: Record<string, string | number | boolean | undefined>;
+  query?: Record<string, string | number | boolean | readonly string[] | undefined>;
   headers?: Record<string, string>;
   auth?: boolean;
   responseType?: "json" | "bytes" | "empty" | "raw";
@@ -3104,6 +3895,7 @@ export class Ring0Error extends Error {
   readonly method?: string;
   readonly path?: string;
   readonly retryAfterSecs?: number;
+  readonly shouldRetry?: boolean;
 
   constructor(message: string, details: Ring0ErrorDetails = {}) {
     super(message, details.cause !== undefined ? { cause: details.cause } : undefined);
@@ -3114,6 +3906,7 @@ export class Ring0Error extends Error {
     this.method = details.method;
     this.path = details.path;
     this.retryAfterSecs = details.retryAfterSecs;
+    this.shouldRetry = details.shouldRetry;
   }
 }
 
@@ -3129,6 +3922,52 @@ function normalizeApiBase(url?: string): string {
 function normalizeEdgeBase(url?: string): string {
   const trimmed = typeof url === "string" ? url.trim() : "";
   return (trimmed || DEFAULT_EDGE_URL).replace(/\/+$/, "");
+}
+
+function isLoopbackHost(hostname?: string): boolean {
+  if (!hostname) return false;
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "localhost" || h === "::1" || /^127(?:\.\d{1,3}){3}$/.test(h);
+}
+
+function buildSandboxCreateBody(
+  req: Partial<CreateSandboxRequest> & { auto_wake?: boolean },
+  options: { includeCreateOnly?: boolean; includeNamedOnly?: boolean } = {},
+): Record<string, unknown> {
+  return stripUndefined({
+    ...(options.includeNamedOnly ? { auto_wake: req.auto_wake } : {}),
+    name: req.name,
+    size: req.size,
+    region: req.region,
+    nested_kvm: req.nested_kvm,
+    from_snapshot: req.from_snapshot,
+    template: req.template,
+    environment: req.environment,
+    third_party: req.third_party,
+    idle_hibernate_secs: req.idle_hibernate_secs,
+    hard_ttl_secs: req.hard_ttl_secs,
+    ttl_action: req.ttl_action,
+    pre_hibernate_grace_secs: req.pre_hibernate_grace_secs,
+    pre_delete_grace_secs: req.pre_delete_grace_secs,
+    env_vars: req.env_vars,
+    secrets: req.secrets,
+    secret_files: req.secret_files,
+    setup_script: req.setup_script,
+    ssh_authorized_keys: req.ssh_authorized_keys,
+    network_policy: req.network_policy,
+    max_llm_spend_usd: req.max_llm_spend_usd,
+    max_compute_cost_usd: req.max_compute_cost_usd,
+    compute_cost_action: req.compute_cost_action,
+    vlan: req.vlan,
+    volumes: req.volumes,
+    rewind_buffer_size: req.rewind_buffer_size,
+    auto_checkpoint_on_exec: req.auto_checkpoint_on_exec,
+    ephemeral: req.ephemeral,
+    external_id: req.external_id,
+    ...(options.includeCreateOnly ? { on_conflict: req.on_conflict } : {}),
+    ttl_warning_secs: req.ttl_warning_secs,
+    labels: req.labels,
+  });
 }
 
 const ENCODED_TRAVERSAL_RE = /%(?:2e|2f|5c|00)/i;
@@ -3220,6 +4059,96 @@ function encodeBase64(data: Uint8Array | ArrayBuffer): string {
 const DEFAULT_USER_AGENT = "ring0-sdk-ts/0.12.0"; // x-release-please-version
 const RETRYABLE_SERVER_STATUS = new Set([502, 503, 504]);
 const DEFAULT_MAX_RETRY_DELAY_MS = 60_000;
+const TRACEPARENT_RE = /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/;
+const ZERO_TRACE_ID = "00000000000000000000000000000000";
+const ZERO_SPAN_ID = "0000000000000000";
+
+function randomHexBytes(byteCount: number): string {
+  const bytes = new Uint8Array(byteCount);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < byteCount; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  let hex = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    hex += bytes[i].toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+/** Parse a W3C Trace Context `traceparent` header (`00-<32hex>-<16hex>-<2hex>`). */
+export function parseTraceparent(raw: string): ParsedTraceparent | null {
+  if (typeof raw !== "string") return null;
+  const match = TRACEPARENT_RE.exec(raw.trim());
+  if (!match) return null;
+  const [, traceId, spanId, traceFlags] = match;
+  if (traceId === ZERO_TRACE_ID || spanId === ZERO_SPAN_ID) return null;
+  return { version: "00", traceId, spanId, traceFlags };
+}
+
+/** Return true when `raw` is a strictly valid W3C `traceparent` header. */
+export function isValidTraceparent(raw: string): boolean {
+  return parseTraceparent(raw) !== null;
+}
+
+/** Format a canonical W3C `traceparent` header string. */
+export function formatTraceparent(traceId: string, spanId: string, sampled = true): string {
+  return `00-${traceId}-${spanId}-${sampled ? "01" : "00"}`;
+}
+
+/** Generate a fresh W3C `traceparent` header, optionally inheriting `traceId` from a parent `traceparent`. */
+export function generateTraceparent(parentTraceparent?: string | null): {
+  traceparent: string;
+  traceId: string;
+  spanId: string;
+  parentSpanId?: string;
+} {
+  const parent = parentTraceparent ? parseTraceparent(parentTraceparent) : null;
+  let traceId = parent ? parent.traceId : randomHexBytes(16);
+  if (traceId === ZERO_TRACE_ID) traceId = "00000000000000000000000000000001";
+  let spanId = randomHexBytes(8);
+  if (spanId === ZERO_SPAN_ID) spanId = "0000000000000001";
+  const traceFlags = parent ? parent.traceFlags : "01";
+  return {
+    traceparent: `00-${traceId}-${spanId}-${traceFlags}`,
+    traceId,
+    spanId,
+    parentSpanId: parent?.spanId,
+  };
+}
+
+function extractSandboxIdFromPath(path: string): string | undefined {
+  const match = /^\/sandboxes\/([^/?#]+)/.exec(path);
+  if (!match) return undefined;
+  const seg = decodeURIComponent(match[1]);
+  return seg === "named" ? undefined : seg;
+}
+
+function extractSandboxIdFromBody(data: unknown): string | undefined {
+  if (!data || typeof data !== "object") return undefined;
+  const rec = data as Record<string, unknown>;
+  if (typeof rec.id === "string" && rec.id.startsWith("sbx-")) {
+    return rec.id;
+  }
+  if (rec.sandbox && typeof rec.sandbox === "object") {
+    const nested = rec.sandbox as Record<string, unknown>;
+    if (typeof nested.id === "string" && nested.id.length > 0) {
+      return nested.id;
+    }
+  }
+  return undefined;
+}
+
+function parseShouldRetryHeader(headerValue: string | null | undefined): boolean | undefined {
+  if (!headerValue) return undefined;
+  const trimmed = headerValue.trim().toLowerCase();
+  if (trimmed === "true") return true;
+  if (trimmed === "false") return false;
+  return undefined;
+}
 
 function parseRetryAfterHeader(headerValue: string | null | undefined, nowMs = Date.now()): number | undefined {
   if (!headerValue) return undefined;
@@ -3284,6 +4213,9 @@ export class Ring0Client {
   readonly retryAttempts: number;
   readonly retryBaseMs: number;
   readonly maxRetryDelayMs: number;
+  readonly otelEnabled: boolean;
+  private readonly _traceparent?: string | (() => string | null | undefined);
+  private readonly _tracer?: Ring0TracerHook;
   private readonly _fetch: typeof globalThis.fetch;
 
   constructor(options: Ring0ClientOptions = {}) {
@@ -3292,10 +4224,32 @@ export class Ring0Client {
     this.apiUrl = normalizeApiBase(options.apiUrl ?? env.RING0_API_URL ?? DEFAULT_API_URL);
     this.edgeUrl = normalizeEdgeBase(options.edgeUrl ?? env.RING0_EDGE_URL ?? DEFAULT_EDGE_URL);
     this.apiKey = options.apiKey ?? env.RING0_API_KEY ?? "";
+    let parsedApiUrl: URL;
+    try {
+      parsedApiUrl = new URL(this.apiUrl);
+    } catch {
+      throw new Ring0Error(`Invalid Ring0 API URL: ${this.apiUrl}`, {
+        code: "invalid_api_url",
+      });
+    }
+    if (
+      this.apiKey &&
+      !options.allowInsecureHttp &&
+      parsedApiUrl.protocol !== "https:" &&
+      !(parsedApiUrl.protocol === "http:" && isLoopbackHost(parsedApiUrl.hostname))
+    ) {
+      throw new Ring0Error(
+        `Refusing to send API key over non-loopback plaintext HTTP URL: ${this.apiUrl}`,
+        { code: "insecure_api_url" },
+      );
+    }
     this.timeoutMs = options.timeoutMs ?? 60_000;
     this.retryAttempts = Math.max(1, options.retryAttempts ?? 3);
     this.retryBaseMs = Math.max(1, options.retryBaseMs ?? 500);
     this.maxRetryDelayMs = Math.max(0, options.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS);
+    this.otelEnabled = Boolean(options.otelEnabled ?? false);
+    this._traceparent = options.traceparent;
+    this._tracer = options.tracer;
     this._fetch = options.fetch ?? globalThis.fetch;
 
     if (typeof this._fetch !== "function") {
@@ -3343,7 +4297,13 @@ export class Ring0Client {
     if (query) {
       const params = new URLSearchParams();
       for (const [key, val] of Object.entries(query)) {
-        if (val !== undefined && val !== null) {
+        if (Array.isArray(val)) {
+          for (const item of val) {
+            if (item !== undefined && item !== null) {
+              params.append(key, String(item));
+            }
+          }
+        } else if (val !== undefined && val !== null) {
           params.set(key, String(val));
         }
       }
@@ -3361,6 +4321,114 @@ export class Ring0Client {
       headers["Authorization"] = `Bearer ${this.apiKey}`;
     }
 
+    const explicitTpKey = Object.keys(headers).find((k) => k.toLowerCase() === "traceparent");
+    const rawExplicitTp = explicitTpKey ? headers[explicitTpKey] : undefined;
+    const configuredTp =
+      typeof this._traceparent === "function" ? this._traceparent() : this._traceparent;
+    const parentTpCandidate = rawExplicitTp ?? configuredTp ?? undefined;
+    const validParentTp =
+      typeof parentTpCandidate === "string" && isValidTraceparent(parentTpCandidate)
+        ? parentTpCandidate.trim()
+        : undefined;
+    const tracingActive =
+      this.otelEnabled || this._tracer !== undefined || validParentTp !== undefined;
+
+    const spanName = `ring0.${method.toUpperCase()} ${path}`;
+    const spanStartMs = Date.now();
+    const spanAttrs: Record<string, string | number | boolean> = {
+      "http.request.method": method.toUpperCase(),
+      "url.path": path,
+    };
+    const pathSandboxId = extractSandboxIdFromPath(path);
+    if (pathSandboxId) {
+      spanAttrs["ring0.sandbox_id"] = pathSandboxId;
+    }
+
+    let otelSpan: Ring0OtelSpanLike | undefined;
+    let activeTraceId = "";
+    let activeSpanId = "";
+    let activeParentSpanId: string | undefined;
+    let activeTraceparent: string | undefined;
+
+    if (tracingActive) {
+      if (this._tracer && typeof this._tracer === "object" && typeof this._tracer.startSpan === "function") {
+        otelSpan = this._tracer.startSpan(spanName, { attributes: { ...spanAttrs } });
+      }
+      const spanCtx = otelSpan?.spanContext?.();
+      if (
+        spanCtx &&
+        typeof spanCtx.traceId === "string" &&
+        typeof spanCtx.spanId === "string" &&
+        isValidTraceparent(formatTraceparent(spanCtx.traceId, spanCtx.spanId, (spanCtx.traceFlags ?? 1) !== 0))
+      ) {
+        activeTraceId = spanCtx.traceId;
+        activeSpanId = spanCtx.spanId;
+        activeParentSpanId = validParentTp ? parseTraceparent(validParentTp)?.spanId : undefined;
+        activeTraceparent = formatTraceparent(
+          spanCtx.traceId,
+          spanCtx.spanId,
+          (spanCtx.traceFlags ?? 1) !== 0,
+        );
+      } else if (rawExplicitTp && validParentTp) {
+        const parsed = parseTraceparent(validParentTp)!;
+        activeTraceId = parsed.traceId;
+        activeSpanId = parsed.spanId;
+        activeTraceparent = validParentTp;
+      } else if (validParentTp && !this.otelEnabled && this._tracer === undefined) {
+        const parsed = parseTraceparent(validParentTp)!;
+        activeTraceId = parsed.traceId;
+        activeSpanId = parsed.spanId;
+        activeTraceparent = validParentTp;
+      } else {
+        const generated = generateTraceparent(validParentTp);
+        activeTraceId = generated.traceId;
+        activeSpanId = generated.spanId;
+        activeParentSpanId = generated.parentSpanId;
+        activeTraceparent = generated.traceparent;
+      }
+      if (!explicitTpKey && activeTraceparent) {
+        headers["traceparent"] = activeTraceparent;
+      }
+    }
+
+    const finishSpan = (status: "ok" | "error", httpStatus?: number, resultData?: unknown, errMsg?: string) => {
+      if (!tracingActive) return;
+      if (httpStatus !== undefined && httpStatus > 0) {
+        spanAttrs["http.response.status_code"] = httpStatus;
+        otelSpan?.setAttribute?.("http.response.status_code", httpStatus);
+      }
+      const bodySbxId = extractSandboxIdFromBody(resultData);
+      if (bodySbxId && !spanAttrs["ring0.sandbox_id"]) {
+        spanAttrs["ring0.sandbox_id"] = bodySbxId;
+        otelSpan?.setAttribute?.("ring0.sandbox_id", bodySbxId);
+      }
+      if (status === "error") {
+        otelSpan?.setStatus?.({ code: 2, message: errMsg });
+      } else {
+        otelSpan?.setStatus?.({ code: 1 });
+      }
+      otelSpan?.end?.();
+      if (activeTraceparent) {
+        const record: Ring0SpanRecord = {
+          name: spanName,
+          traceId: activeTraceId,
+          spanId: activeSpanId,
+          parentSpanId: activeParentSpanId,
+          traceparent: activeTraceparent,
+          startTimeMs: spanStartMs,
+          endTimeMs: Date.now(),
+          attributes: { ...spanAttrs },
+          status,
+          error: errMsg,
+        };
+        if (typeof this._tracer === "function") {
+          this._tracer(record);
+        } else if (this._tracer && typeof this._tracer.onSpan === "function") {
+          this._tracer.onSpan(record);
+        }
+      }
+    };
+
     const serializedBody = body !== undefined ? JSON.stringify(body) : undefined;
     if (serializedBody !== undefined) {
       headers["Content-Type"] = headers["Content-Type"] ?? "application/json";
@@ -3368,103 +4436,149 @@ export class Ring0Client {
 
     const maxAttempts = this.retryAttempts;
     let response: Response | undefined;
-    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      const init: RequestInit = { method, headers, body: serializedBody };
-      const effectiveSignal = combineSignals(signal, timeoutMs);
-      if (effectiveSignal) {
-        init.signal = effectiveSignal;
-      }
-      try {
-        response = await this._fetch(url, init);
-      } catch (err: unknown) {
-        if (signal?.aborted) {
-          throw err;
+    try {
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        const init: RequestInit = {
+          method,
+          headers,
+          body: serializedBody,
+          redirect: "manual",
+        };
+        const effectiveSignal = combineSignals(signal, timeoutMs);
+        if (effectiveSignal) {
+          init.signal = effectiveSignal;
         }
-        const errMsg = err instanceof Error ? err.message : String(err);
-        throw new Ring0Error(`Network request failed (${method} ${path}): ${errMsg}`, {
+        try {
+          response = await this._fetch(url, init);
+        } catch (err: unknown) {
+          if (signal?.aborted) {
+            throw err;
+          }
+          const errMsg = err instanceof Error ? err.message : String(err);
+          throw new Ring0Error(`Network request failed (${method} ${path}): ${errMsg}`, {
+            status: 0,
+            code: "network_error",
+            method,
+            path,
+            cause: err,
+          });
+        }
+
+        if (
+          response.type === "opaqueredirect" ||
+          (response.status >= 300 && response.status < 400)
+        ) {
+          await response.body?.cancel().catch(() => {});
+          const location = response.headers?.get("location");
+          const targetSuffix = location ? ` to ${location}` : "";
+          throw new Ring0Error(
+            `HTTP redirect (${response.status || "opaque"})${targetSuffix} is not permitted by Ring0Client`,
+            {
+              status: response.status,
+              code: "redirect_not_allowed",
+              method,
+              path,
+            },
+          );
+        }
+
+        if (response.ok) break;
+        const shouldRetryHeader = parseShouldRetryHeader(response.headers?.get("should-retry"));
+        const headerRetryAfter = parseRetryAfterHeader(response.headers?.get("retry-after"));
+        let preReadText: string | undefined;
+        let retryAfterSecs = headerRetryAfter;
+
+        if (shouldRetryHeader === false) {
+          await this._throwApiError(response, method, path, preReadText, retryAfterSecs, false);
+        }
+
+        if (response.status === 429) {
+          if (retryAfterSecs === undefined) {
+            preReadText = await response.text().catch(() => "");
+            try {
+              const parsed = preReadText ? JSON.parse(preReadText) : undefined;
+              retryAfterSecs = parseRetryAfterBody(parsed);
+            } catch {
+              retryAfterSecs = undefined;
+            }
+          }
+          // Only retry HTTP 429 when the server signals a transient backoff via Retry-After,
+          // retry_after_secs, or explicit Should-Retry: true. Plan/quota/limit 429s omit both.
+          if (attempt + 1 < maxAttempts && (retryAfterSecs !== undefined || shouldRetryHeader === true)) {
+            if (preReadText === undefined) {
+              await response.body?.cancel().catch(() => {});
+            }
+            const delayMs =
+              retryAfterSecs !== undefined
+                ? Math.min(Math.max(0, Math.round(retryAfterSecs * 1000)), this.maxRetryDelayMs)
+                : Math.min(this.retryBaseMs * 2 ** attempt, 10_000);
+            await sleepWithSignal(delayMs, signal);
+            continue;
+          }
+        } else if (retry && attempt + 1 < maxAttempts && RETRYABLE_SERVER_STATUS.has(response.status)) {
+          await response.body?.cancel().catch(() => {});
+          const delayMs =
+            headerRetryAfter !== undefined
+              ? Math.min(Math.max(0, Math.round(headerRetryAfter * 1000)), this.maxRetryDelayMs)
+              : Math.min(this.retryBaseMs * 2 ** attempt, 10_000);
+          await sleepWithSignal(delayMs, signal);
+          continue;
+        }
+
+        await this._throwApiError(response, method, path, preReadText, retryAfterSecs, shouldRetryHeader);
+      }
+
+      if (!response) {
+        throw new Ring0Error(`Request failed (${method} ${path})`, {
           status: 0,
           code: "network_error",
+          method,
+          path,
+        });
+      }
+
+      if (responseType === "raw") {
+        finishSpan("ok", response.status);
+        return response as T;
+      }
+
+      if (responseType === "empty" || response.status === 204) {
+        finishSpan("ok", response.status);
+        return undefined as T;
+      }
+
+      if (responseType === "bytes") {
+        const buf = await response.arrayBuffer();
+        finishSpan("ok", response.status);
+        return new Uint8Array(buf) as T;
+      }
+
+      const text = await response.text();
+      if (!text) {
+        finishSpan("ok", response.status);
+        return undefined as T;
+      }
+      let parsedJson: T;
+      try {
+        parsedJson = JSON.parse(text) as T;
+      } catch (err: unknown) {
+        throw new Ring0Error(`Failed to parse JSON response for ${method} ${path}`, {
+          status: response.status,
+          code: "invalid_json",
+          body: text,
           method,
           path,
           cause: err,
         });
       }
-
-      if (response.ok) break;
-      const headerRetryAfter = parseRetryAfterHeader(response.headers?.get("retry-after"));
-      let preReadText: string | undefined;
-      let retryAfterSecs = headerRetryAfter;
-
-      if (response.status === 429) {
-        if (retryAfterSecs === undefined) {
-          preReadText = await response.text().catch(() => "");
-          try {
-            const parsed = preReadText ? JSON.parse(preReadText) : undefined;
-            retryAfterSecs = parseRetryAfterBody(parsed);
-          } catch {
-            retryAfterSecs = undefined;
-          }
-        }
-        // Only retry HTTP 429 when the server signals a transient backoff via Retry-After
-        // or retry_after_secs (capacity / rate-limit 429s). Plan/quota/limit 429s omit both.
-        if (attempt + 1 < maxAttempts && retryAfterSecs !== undefined) {
-          if (preReadText === undefined) {
-            await response.body?.cancel().catch(() => {});
-          }
-          const delayMs = Math.min(Math.max(0, Math.round(retryAfterSecs * 1000)), this.maxRetryDelayMs);
-          await sleepWithSignal(delayMs, signal);
-          continue;
-        }
-      } else if (retry && attempt + 1 < maxAttempts && RETRYABLE_SERVER_STATUS.has(response.status)) {
-        await response.body?.cancel().catch(() => {});
-        const delayMs =
-          headerRetryAfter !== undefined
-            ? Math.min(Math.max(0, Math.round(headerRetryAfter * 1000)), this.maxRetryDelayMs)
-            : Math.min(this.retryBaseMs * 2 ** attempt, 10_000);
-        await sleepWithSignal(delayMs, signal);
-        continue;
-      }
-
-      await this._throwApiError(response, method, path, preReadText, retryAfterSecs);
-    }
-
-    if (!response) {
-      throw new Ring0Error(`Request failed (${method} ${path})`, {
-        status: 0,
-        code: "network_error",
-        method,
-        path,
-      });
-    }
-
-    if (responseType === "raw") {
-      return response as T;
-    }
-
-    if (responseType === "empty" || response.status === 204) {
-      return undefined as T;
-    }
-
-    if (responseType === "bytes") {
-      const buf = await response.arrayBuffer();
-      return new Uint8Array(buf) as T;
-    }
-
-    const text = await response.text();
-    if (!text) {
-      return undefined as T;
-    }
-    try {
-      return JSON.parse(text) as T;
+      finishSpan("ok", response.status, parsedJson);
+      return parsedJson;
     } catch (err: unknown) {
-      throw new Ring0Error(`Failed to parse JSON response for ${method} ${path}`, {
-        status: response.status,
-        code: "invalid_json",
-        body: text,
-        method,
-        path,
-        cause: err,
-      });
+      const httpStatus = err instanceof Ring0Error ? err.status : response?.status;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      otelSpan?.recordException?.(err);
+      finishSpan("error", httpStatus, undefined, errMsg);
+      throw err;
     }
   }
 
@@ -3474,6 +4588,7 @@ export class Ring0Client {
     path: string,
     preReadText?: string,
     retryAfterSecs?: number,
+    shouldRetry?: boolean,
   ): Promise<never> {
     const rawText = preReadText !== undefined ? preReadText : await response.text().catch(() => "");
     let parsed: unknown;
@@ -3497,6 +4612,8 @@ export class Ring0Client {
       retryAfterSecs ??
       parseRetryAfterHeader(response.headers?.get("retry-after")) ??
       parseRetryAfterBody(parsed);
+    const effectiveShouldRetry =
+      shouldRetry ?? parseShouldRetryHeader(response.headers?.get("should-retry"));
 
     throw new Ring0Error(`ring0 API error (${response.status} ${code}): ${message}`, {
       status: response.status,
@@ -3505,6 +4622,7 @@ export class Ring0Client {
       method,
       path,
       retryAfterSecs: effectiveRetryAfter,
+      shouldRetry: effectiveShouldRetry,
     });
   }
 
@@ -3537,6 +4655,56 @@ export class Ring0Client {
     return this._request<BalanceSummary>("GET", "/billing/balance");
   }
 
+  /** GET /api/v1/billing/usage */
+  async getBillingUsage(
+    options?: BillingUsageOptions,
+    signal?: AbortSignal,
+  ): Promise<BillingUsageReport> {
+    const labelList: string[] = [];
+    if (options?.label) {
+      if (Array.isArray(options.label)) {
+        labelList.push(...options.label);
+      } else {
+        labelList.push(options.label);
+      }
+    }
+    if (options?.labels) {
+      for (const [k, v] of Object.entries(options.labels)) {
+        labelList.push(`${k}:${v}`);
+      }
+    }
+    const query = options
+      ? {
+          from: options.from !== undefined ? String(options.from) : undefined,
+          to: options.to !== undefined ? String(options.to) : undefined,
+          group_by: options.group_by,
+          label: labelList.length > 0 ? labelList : undefined,
+          label_key: options.label_key,
+          label_value: options.label_value,
+          sandbox_id: options.sandbox_id,
+          include_deleted: options.include_deleted,
+          limit: options.limit,
+        }
+      : undefined;
+    return this._request<BillingUsageReport>("GET", "/billing/usage", {
+      query,
+      signal,
+      retry: true,
+    });
+  }
+
+  /** GET /api/v1/billing/usage/sandboxes/{id} */
+  async getSandboxUsage(
+    sandboxId: string,
+    signal?: AbortSignal,
+  ): Promise<SandboxUsageDetail> {
+    return this._request<SandboxUsageDetail>(
+      "GET",
+      `/billing/usage/sandboxes/${encodePathSegment(sandboxId)}`,
+      { signal, retry: true },
+    );
+  }
+
   /** GET /api/v1/nodes */
   async listNodes(): Promise<NodeInfo[]> {
     return this._request<NodeInfo[]>("GET", "/nodes");
@@ -3548,29 +4716,7 @@ export class Ring0Client {
 
   /** POST /api/v1/sandboxes */
   async createSandbox(req: CreateSandboxRequest = {}, signal?: AbortSignal): Promise<Sandbox> {
-    const payload = stripUndefined({
-      name: req.name,
-      size: req.size,
-      region: req.region,
-      nested_kvm: req.nested_kvm,
-      from_snapshot: req.from_snapshot,
-      template: req.template,
-      environment: req.environment,
-      third_party: req.third_party,
-      idle_hibernate_secs: req.idle_hibernate_secs,
-      hard_ttl_secs: req.hard_ttl_secs,
-      ttl_action: req.ttl_action,
-      env_vars: req.env_vars,
-      secret_files: req.secret_files,
-      setup_script: req.setup_script,
-      ssh_authorized_keys: req.ssh_authorized_keys,
-      network_policy: req.network_policy,
-      max_llm_spend_usd: req.max_llm_spend_usd,
-      vlan: req.vlan,
-      volumes: req.volumes,
-      rewind_buffer_size: req.rewind_buffer_size,
-      auto_checkpoint_on_exec: req.auto_checkpoint_on_exec,
-    });
+    const payload = buildSandboxCreateBody(req, { includeCreateOnly: true });
     const idempotencyKey = req.idempotency_key || crypto.randomUUID();
     const headers = { "Idempotency-Key": idempotencyKey };
     return this._request<Sandbox>("POST", "/sandboxes", {
@@ -3580,6 +4726,39 @@ export class Ring0Client {
       timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 120_000) : this.timeoutMs,
       retry: true,
     });
+  }
+
+  /** PUT /api/v1/sandboxes/named/{name} */
+  async getOrCreateSandbox(
+    name: string,
+    req: PutNamedSandboxRequest = {},
+    signal?: AbortSignal,
+  ): Promise<NamedSandboxResult> {
+    const payload = buildSandboxCreateBody(req, { includeNamedOnly: true });
+    const safeName = encodePathSegment(name, "name");
+    return this._request<NamedSandboxResult>(
+      "PUT",
+      `/sandboxes/named/${safeName}`,
+      {
+        body: payload,
+        signal,
+        timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 120_000) : this.timeoutMs,
+        retry: true,
+      },
+    );
+  }
+
+  /** GET /api/v1/sandboxes/named/{name} */
+  async getNamedSandbox(name: string, signal?: AbortSignal): Promise<Sandbox> {
+    const safeName = encodePathSegment(name, "name");
+    return this._request<Sandbox>(
+      "GET",
+      `/sandboxes/named/${safeName}`,
+      {
+        signal,
+        retry: true,
+      },
+    );
   }
 
   /** GET /api/v1/sandboxes */
@@ -3604,11 +4783,27 @@ export class Ring0Client {
     const effectiveSignal: AbortSignal | undefined = isSignal
       ? (optionsOrSignal as AbortSignal)
       : signal;
+    const labelList: string[] = [];
+    if (opts?.label) {
+      if (Array.isArray(opts.label)) {
+        labelList.push(...opts.label);
+      } else {
+        labelList.push(opts.label);
+      }
+    }
+    if (opts?.labels) {
+      for (const [k, v] of Object.entries(opts.labels)) {
+        labelList.push(`${k}:${v}`);
+      }
+    }
     const query = opts
       ? {
           state: opts.state,
           size: opts.size,
           name: opts.name,
+          label: labelList.length > 0 ? labelList : undefined,
+          label_key: opts.label_key,
+          label_value: opts.label_value,
           limit: opts.limit,
           offset: opts.offset,
         }
@@ -3639,6 +4834,12 @@ export class Ring0Client {
       idle_hibernate_secs: patch.idle_hibernate_secs,
       hard_ttl_secs: patch.hard_ttl_secs,
       ttl_action: patch.ttl_action,
+      max_compute_cost_usd: patch.max_compute_cost_usd,
+      compute_cost_action: patch.compute_cost_action,
+      pre_hibernate_grace_secs: patch.pre_hibernate_grace_secs,
+      pre_delete_grace_secs: patch.pre_delete_grace_secs,
+      ttl_warning_secs: patch.ttl_warning_secs,
+      labels: patch.labels,
     });
     return this._request<Sandbox>("PATCH", `/sandboxes/${encodePathSegment(id)}`, {
       body: payload,
@@ -3701,12 +4902,83 @@ export class Ring0Client {
   ): Promise<WakeResponse> {
     const payload = stripUndefined({
       reason: opts.reason,
+      reboot: opts.reboot,
     });
     const hasBody = Object.keys(payload).length > 0;
     return this._request<WakeResponse>("POST", `/sandboxes/${encodePathSegment(id)}/wake`, {
       body: hasBody ? payload : undefined,
       signal,
       timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 120_000) : this.timeoutMs,
+      retry: true,
+    });
+  }
+
+  /** GET /api/v1/sandboxes/{id}/keep-awake */
+  async getKeepAwake(id: string, signal?: AbortSignal): Promise<KeepAwakeLease> {
+    return this._request<KeepAwakeLease>("GET", `/sandboxes/${encodePathSegment(id)}/keep-awake`, {
+      signal,
+      retry: true,
+    });
+  }
+
+  /** POST /api/v1/sandboxes/{id}/keep-awake */
+  async setKeepAwake(
+    id: string,
+    durationSecs: number,
+    signal?: AbortSignal,
+  ): Promise<KeepAwakeLease> {
+    return this._request<KeepAwakeLease>("POST", `/sandboxes/${encodePathSegment(id)}/keep-awake`, {
+      body: { duration_secs: durationSecs },
+      signal,
+    });
+  }
+
+  /** DELETE /api/v1/sandboxes/{id}/keep-awake */
+  async releaseKeepAwake(id: string, signal?: AbortSignal): Promise<KeepAwakeLease> {
+    return this._request<KeepAwakeLease>(
+      "DELETE",
+      `/sandboxes/${encodePathSegment(id)}/keep-awake`,
+      {
+        signal,
+        retry: true,
+      },
+    );
+  }
+
+  /** GET /api/v1/sandboxes/{id}/timeline */
+  async getSandboxTimeline(
+    id: string,
+    query: SandboxTimelineQuery = {},
+    signal?: AbortSignal,
+  ): Promise<SandboxTimelineResponse> {
+    return this._request<SandboxTimelineResponse>(
+      "GET",
+      `/sandboxes/${encodePathSegment(id)}/timeline`,
+      {
+        query: {
+          since: query.since,
+          until: query.until,
+          limit: query.limit,
+          cursor: query.cursor,
+        },
+        signal,
+        retry: true,
+      },
+    );
+  }
+
+  /** POST /api/v1/docs/ask */
+  async askDocs(
+    query: string,
+    opts: { limit?: number; signal?: AbortSignal } = {},
+  ): Promise<DocsAskResponse> {
+    const payload = stripUndefined({
+      query,
+      limit: opts.limit,
+    });
+    return this._request<DocsAskResponse>("POST", "/docs/ask", {
+      body: payload,
+      signal: opts.signal,
       retry: true,
     });
   }
@@ -3718,6 +4990,8 @@ export class Ring0Client {
       mode: opts.mode,
       network_policy: opts.network_policy,
       from_checkpoint_id: opts.from_checkpoint_id,
+      ephemeral: opts.ephemeral,
+      labels: opts.labels,
     });
     const hasBody = Object.keys(payload).length > 0;
     const headers = opts.idempotency_key ? { "Idempotency-Key": opts.idempotency_key } : undefined;
@@ -3747,6 +5021,44 @@ export class Ring0Client {
     );
   }
 
+  /** GET /api/v1/sandboxes/{id}/preview-ports */
+  async listPreviewPorts(id: string, signal?: AbortSignal): Promise<PreviewPortsResponse> {
+    return this._request<PreviewPortsResponse>(
+      "GET",
+      `/sandboxes/${encodePathSegment(id)}/preview-ports`,
+      { signal },
+    );
+  }
+
+  /** PUT /api/v1/sandboxes/{id}/preview-ports */
+  async setPreviewPorts(
+    id: string,
+    ports: PreviewPortPolicyInput[],
+    signal?: AbortSignal,
+  ): Promise<SetPreviewPortsResponse> {
+    return this._request<SetPreviewPortsResponse>(
+      "PUT",
+      `/sandboxes/${encodePathSegment(id)}/preview-ports`,
+      {
+        body: { ports },
+        signal,
+      },
+    );
+  }
+
+  /** DELETE /api/v1/sandboxes/{id}/preview-ports/{port} */
+  async deletePreviewPort(
+    id: string,
+    port: number,
+    signal?: AbortSignal,
+  ): Promise<DeletePreviewPortResponse> {
+    return this._request<DeletePreviewPortResponse>(
+      "DELETE",
+      `/sandboxes/${encodePathSegment(id)}/preview-ports/${encodePathSegment(String(port))}`,
+      { signal },
+    );
+  }
+
   /** POST /api/v1/sandboxes/{id}/recover */
   async recoverSandbox(id: string, req: RecoverSandboxRequest): Promise<Sandbox> {
     const payload = stripUndefined({
@@ -3770,6 +5082,24 @@ export class Ring0Client {
         query: {
           range: query.range,
         },
+      },
+    );
+  }
+
+  /** GET /api/v1/sandboxes/{id}/right-sizing */
+  async getSandboxRightSizing(
+    id: string,
+    query: SandboxMetricsQuery = {},
+    signal?: AbortSignal,
+  ): Promise<RightSizingAdvice> {
+    return this._request<RightSizingAdvice>(
+      "GET",
+      `/sandboxes/${encodePathSegment(id)}/right-sizing`,
+      {
+        query: {
+          range: query.range,
+        },
+        signal,
       },
     );
   }
@@ -3854,6 +5184,8 @@ export class Ring0Client {
       max_output_bytes: req.max_output_bytes,
       freeze_on_failure: req.freeze_on_failure,
       freeze_ttl_hours: req.freeze_ttl_hours,
+      callback_url: req.callback_url,
+      callback_secret: req.callback_secret,
     });
     const headers = req.idempotency_key ? { "Idempotency-Key": req.idempotency_key } : undefined;
     return this._request<RunStatus>("POST", `/sandboxes/${encodePathSegment(id)}/runs`, {
@@ -3899,6 +5231,33 @@ export class Ring0Client {
         },
         signal,
         retry: true,
+      },
+    );
+  }
+
+  /** POST /api/v1/sandboxes/{id}/runs/{run_id}/wait?timeout_secs=... */
+  async waitRun(
+    id: string,
+    runId: string,
+    opts: WaitRunOptions = {},
+    signal?: AbortSignal,
+  ): Promise<RunStatus> {
+    const serverTimeoutSecs =
+      typeof opts.timeout_secs === "number" && opts.timeout_secs > 0
+        ? Math.min(opts.timeout_secs, 120)
+        : 30;
+    const timeoutMs =
+      this.timeoutMs > 0
+        ? Math.max(this.timeoutMs, (serverTimeoutSecs + 15) * 1000)
+        : this.timeoutMs;
+    return this._request<RunStatus>(
+      "POST",
+      `/sandboxes/${encodePathSegment(id)}/runs/${encodePathSegment(runId)}/wait`,
+      {
+        query: { timeout_secs: opts.timeout_secs },
+        body: {},
+        timeoutMs,
+        signal,
       },
     );
   }
@@ -4245,6 +5604,150 @@ export class Ring0Client {
     );
   }
 
+  /** Click at (x, y) with optional button (1..=3), repeat count (1..=10), and modifiers. */
+  async desktopMouseClick(
+    id: string,
+    opts: DesktopMouseClickOptions,
+  ): Promise<DesktopInputResponse> {
+    return this.desktopInput(
+      id,
+      stripUndefined({
+        action: "mouse_click" as const,
+        x: opts.x,
+        y: opts.y,
+        button: opts.button,
+        count: opts.count,
+        modifiers: opts.modifiers,
+        target: opts.target,
+      }) as DesktopInputAction,
+    );
+  }
+
+  /** Double-click at (x, y) with optional button (1..=3) and modifiers. */
+  async desktopDoubleClick(
+    id: string,
+    opts: DesktopDoubleClickOptions,
+  ): Promise<DesktopInputResponse> {
+    return this.desktopInput(
+      id,
+      stripUndefined({
+        action: "double_click" as const,
+        x: opts.x,
+        y: opts.y,
+        button: opts.button,
+        modifiers: opts.modifiers,
+        target: opts.target,
+      }) as DesktopInputAction,
+    );
+  }
+
+  /** Press and hold a mouse button (optionally moving to x/y first). */
+  async mouseDown(
+    id: string,
+    opts: DesktopMouseHoldOptions = {},
+  ): Promise<DesktopInputResponse> {
+    return this.desktopInput(
+      id,
+      stripUndefined({
+        action: "mouse_down" as const,
+        x: opts.x,
+        y: opts.y,
+        button: opts.button,
+        target: opts.target,
+      }) as DesktopInputAction,
+    );
+  }
+
+  /** Release a held mouse button (optionally moving to x/y first). */
+  async mouseUp(
+    id: string,
+    opts: DesktopMouseHoldOptions = {},
+  ): Promise<DesktopInputResponse> {
+    return this.desktopInput(
+      id,
+      stripUndefined({
+        action: "mouse_up" as const,
+        x: opts.x,
+        y: opts.y,
+        button: opts.button,
+        target: opts.target,
+      }) as DesktopInputAction,
+    );
+  }
+
+  /** Drag from (x, y) to (endX/end_x, endY/end_y) with optional button, steps, and modifiers. */
+  async mouseDrag(id: string, opts: DesktopMouseDragOptions): Promise<DesktopInputResponse> {
+    const end_x = opts.end_x ?? opts.endX;
+    const end_y = opts.end_y ?? opts.endY;
+    if (typeof end_x !== "number" || typeof end_y !== "number") {
+      throw new Error("mouseDrag requires endX/endY (or end_x/end_y) coordinates");
+    }
+    return this.desktopInput(
+      id,
+      stripUndefined({
+        action: "mouse_drag" as const,
+        x: opts.x,
+        y: opts.y,
+        end_x,
+        end_y,
+        button: opts.button,
+        steps: opts.steps,
+        modifiers: opts.modifiers,
+        target: opts.target,
+      }) as DesktopInputAction,
+    );
+  }
+
+  /** Press and hold a keyboard key until released with keyUp. */
+  async keyDown(
+    id: string,
+    key: string,
+    opts: DesktopKeyHoldOptions = {},
+  ): Promise<DesktopInputResponse> {
+    return this.desktopInput(
+      id,
+      stripUndefined({
+        action: "key_down" as const,
+        key,
+        target: opts.target,
+      }) as DesktopInputAction,
+    );
+  }
+
+  /** Release a previously held keyboard key. */
+  async keyUp(
+    id: string,
+    key: string,
+    opts: DesktopKeyHoldOptions = {},
+  ): Promise<DesktopInputResponse> {
+    return this.desktopInput(
+      id,
+      stripUndefined({
+        action: "key_up" as const,
+        key,
+        target: opts.target,
+      }) as DesktopInputAction,
+    );
+  }
+
+  /** Scroll vertically (deltaY/delta_y) and/or horizontally (deltaX/delta_x) with optional modifiers. */
+  async desktopScroll(id: string, opts: DesktopScrollOptions): Promise<DesktopInputResponse> {
+    const delta_y = opts.delta_y ?? opts.deltaY;
+    const delta_x = opts.delta_x ?? opts.deltaX;
+    return this.desktopInput(
+      id,
+      stripUndefined({
+        action: "scroll" as const,
+        x: opts.x,
+        y: opts.y,
+        delta_y,
+        delta_x,
+        modifiers: opts.modifiers,
+        target: opts.target,
+      }) as DesktopInputAction,
+    );
+  }
+
   /** POST /api/v1/sandboxes/{id}/browser */
   async startBrowser(id: string, opts: BrowserStartRequest = {}): Promise<BrowserStartResponse> {
     const payload = stripUndefined({
@@ -4550,6 +6053,7 @@ export class Ring0Client {
     const payload = stripUndefined({
       name: input.name,
       scopes: input.scopes,
+      sandbox_ids: input.sandbox_ids ?? input.sandboxIds,
       org_id: input.org_id,
       plan: input.plan,
       expires_in_days: input.expires_in_days,
@@ -4557,6 +6061,25 @@ export class Ring0Client {
       include_admin_scopes: input.include_admin_scopes,
     });
     return this._request<ApiKeyView>("POST", "/api-keys", { body: payload });
+  }
+
+  /** GET /api/v1/api-keys/self */
+  async getSelfApiKey(): Promise<ApiKeySelfView> {
+    return this._request<ApiKeySelfView>("GET", "/api-keys/self", { retry: true });
+  }
+
+  /** POST /api/v1/api-keys/attenuate */
+  async attenuateApiKey(input: AttenuateApiKeyRequest = {}): Promise<ApiKeyView> {
+    const payload = stripUndefined({
+      name: input.name,
+      scopes: input.scopes,
+      sandbox_ids: input.sandbox_ids ?? input.sandboxIds,
+      expires_in_secs: input.expires_in_secs ?? input.expiresInSecs,
+      expires_in_days: input.expires_in_days ?? input.expiresInDays,
+      max_ttl_secs: input.max_ttl_secs ?? input.maxTtlSecs,
+      ttl_preset: input.ttl_preset ?? input.ttlPreset,
+    });
+    return this._request<ApiKeyView>("POST", "/api-keys/attenuate", { body: payload });
   }
 
   /** POST /api/v1/api-keys/{id}/lock */
@@ -4592,8 +6115,12 @@ export class Ring0Client {
   }
 
   /** DELETE /api/v1/api-keys/{id} (204 No Content) */
-  async revokeApiKey(id: string): Promise<void> {
+  async revokeApiKey(id: string, opts?: { cascade?: boolean }): Promise<void> {
     await this._request<void>("DELETE", `/api-keys/${encodePathSegment(id)}`, {
+      query:
+        opts?.cascade !== undefined
+          ? { cascade: opts.cascade ? "true" : "false" }
+          : undefined,
       responseType: "empty",
     });
   }
@@ -4819,6 +6346,7 @@ export class Ring0Client {
       name: req.name,
       mode: req.mode,
       labels: req.labels,
+      sandbox_labels: req.sandbox_labels,
       max_compute_cost_usd: req.max_compute_cost_usd,
       max_llm_spend_usd: req.max_llm_spend_usd,
       budgets: req.budgets,
@@ -5216,6 +6744,42 @@ export class Ring0Client {
     return this._request<GitHubActionsJobDetail>(
       "GET",
       `/integrations/github-actions/jobs/${encodePathSegment(jobId)}`,
+    );
+  }
+
+  /** POST /api/v1/integrations/github-actions/jobs/{job_id}/debug */
+  async debugGhaJob(
+    jobId: string,
+    req: DebugGhaJobRequest = {},
+    signal?: AbortSignal,
+  ): Promise<DebugGhaJobResponse> {
+    const payload = stripUndefined({
+      name: req.name,
+      size: req.size,
+      ttl_secs: req.ttl_secs,
+      network_policy: req.network_policy,
+      include_snapshot: req.include_snapshot,
+      race_count: req.race_count,
+    });
+    return this._request<DebugGhaJobResponse>(
+      "POST",
+      `/integrations/github-actions/jobs/${encodePathSegment(jobId)}/debug`,
+      {
+        body: payload,
+        signal,
+      },
+    );
+  }
+
+  /** GET /api/v1/integrations/github-actions/jobs/{job_id}/right-sizing */
+  async getGhaJobRightSizing(
+    jobId: string,
+    signal?: AbortSignal,
+  ): Promise<RightSizingAdvice> {
+    return this._request<RightSizingAdvice>(
+      "GET",
+      `/integrations/github-actions/jobs/${encodePathSegment(jobId)}/right-sizing`,
+      { signal },
     );
   }
   /**
@@ -5747,6 +7311,51 @@ export class Ring0Client {
   }
 
   // -------------------------------------------------------------------------
+  // Organization OpenTelemetry OTLP/HTTP Exporter (Pro & Scale)
+  // -------------------------------------------------------------------------
+
+  /** GET /api/v1/observability/otel */
+  async getOtelConfig(signal?: AbortSignal): Promise<OtelExporterConfig> {
+    return this._request<OtelExporterConfig>("GET", "/observability/otel", {
+      signal,
+      retry: true,
+    });
+  }
+
+  /** PUT /api/v1/observability/otel */
+  async setOtelConfig(
+    req: SetOtelConfigRequest,
+    signal?: AbortSignal,
+  ): Promise<OtelExporterConfig> {
+    const payload = stripUndefined({
+      enabled: req.enabled,
+      endpoint_url: req.endpoint_url,
+      headers: req.headers,
+      auth_secret_ref: req.auth_secret_ref === null ? "" : req.auth_secret_ref,
+      include_events: req.include_events,
+    });
+    return this._request<OtelExporterConfig>("PUT", "/observability/otel", {
+      body: payload,
+      signal,
+    });
+  }
+
+  /** DELETE /api/v1/observability/otel */
+  async deleteOtelConfig(signal?: AbortSignal): Promise<DeleteOtelConfigResponse> {
+    return this._request<DeleteOtelConfigResponse>("DELETE", "/observability/otel", {
+      signal,
+    });
+  }
+
+  /** POST /api/v1/observability/otel/test */
+  async testOtelConfig(signal?: AbortSignal): Promise<OtelTestResult> {
+    return this._request<OtelTestResult>("POST", "/observability/otel/test", {
+      body: {},
+      signal,
+    });
+  }
+
+  // -------------------------------------------------------------------------
   // Batch Evals
   // -------------------------------------------------------------------------
 
@@ -5777,6 +7386,7 @@ export class Ring0Client {
       network_policy: req.network_policy,
       max_llm_spend_usd: req.max_llm_spend_usd,
       freeze_on_failure: req.freeze_on_failure,
+      labels: req.labels,
     });
     const res = await this._request<EvalRunRecord | { eval: EvalRunRecord }>("POST", "/evals", {
       body: payload,
@@ -6320,6 +7930,118 @@ export class Ring0Client {
         signal,
       },
     );
+  }
+
+  // -------------------------------------------------------------------------
+  // BYO Upstream Egress Proxy & OIDC Workload Identity / Cloud WIF
+  // -------------------------------------------------------------------------
+
+  /** POST /api/v1/sandboxes/{id}/network-policy/test-upstream */
+  async testUpstreamProxy(
+    id: string,
+    req: TestUpstreamProxyRequest = {},
+    signal?: AbortSignal,
+  ): Promise<TestUpstreamProxyResponse> {
+    const payload = stripUndefined({
+      upstream_proxy: req.upstream_proxy,
+      timeout_secs: req.timeout_secs,
+    });
+    return this._request<TestUpstreamProxyResponse>(
+      "POST",
+      `/sandboxes/${encodePathSegment(id)}/network-policy/test-upstream`,
+      { body: payload, signal },
+    );
+  }
+
+  /** POST /api/v1/sandboxes/{id}/oidc-token */
+  async mintSandboxOidcToken(
+    id: string,
+    req: MintSandboxOidcTokenRequest,
+    signal?: AbortSignal,
+  ): Promise<MintSandboxOidcTokenResponse> {
+    const payload = stripUndefined({
+      audience: req.audience,
+      ttl_secs: req.ttl_secs,
+      grant_id: req.grant_id,
+    });
+    return this._request<MintSandboxOidcTokenResponse>(
+      "POST",
+      `/sandboxes/${encodePathSegment(id)}/oidc-token`,
+      { body: payload, signal },
+    );
+  }
+
+  /** GET /.well-known/jwks.json (public asymmetric workload identity JWKS) */
+  async getOidcJwks(signal?: AbortSignal): Promise<OidcJwksResponse> {
+    return this._request<OidcJwksResponse>("GET", "/.well-known/jwks.json", {
+      auth: false,
+      signal,
+      retry: true,
+    });
+  }
+
+  /** GET /api/v1/auth/oidc-trust-bindings */
+  async listOidcTrustBindings(signal?: AbortSignal): Promise<OidcTrustBinding[]> {
+    return this._request<OidcTrustBinding[]>("GET", "/auth/oidc-trust-bindings", {
+      signal,
+      retry: true,
+    });
+  }
+
+  /** POST /api/v1/auth/oidc-trust-bindings */
+  async createOidcTrustBinding(
+    req: CreateOidcTrustBindingRequest,
+    signal?: AbortSignal,
+  ): Promise<OidcTrustBinding> {
+    const payload = stripUndefined({
+      name: req.name,
+      issuer: req.issuer,
+      audience: req.audience,
+      jwks_uri: req.jwks_uri,
+      subject_pattern: req.subject_pattern,
+      claim_match: req.claim_match,
+      granted_scopes: req.granted_scopes,
+      max_ttl_secs: req.max_ttl_secs,
+    });
+    return this._request<OidcTrustBinding>("POST", "/auth/oidc-trust-bindings", {
+      body: payload,
+      signal,
+    });
+  }
+
+  /** DELETE /api/v1/auth/oidc-trust-bindings/{id} */
+  async deleteOidcTrustBinding(id: string, signal?: AbortSignal): Promise<void> {
+    await this._request<void>("DELETE", `/auth/oidc-trust-bindings/${encodePathSegment(id)}`, {
+      responseType: "empty",
+      signal,
+    });
+  }
+
+  /** POST /api/v1/auth/oidc/exchange (public keyless Cloud WIF token exchange) */
+  async exchangeOidcToken(
+    req: OidcTokenExchangeRequest,
+    signal?: AbortSignal,
+  ): Promise<OidcTokenExchangeResponse> {
+    if (typeof req.binding_id !== "string" || !req.binding_id.trim()) {
+      throw new Ring0Error("binding_id is required for OIDC token exchange", {
+        code: "invalid_argument",
+      });
+    }
+    if (typeof req.token !== "string" || !req.token.trim()) {
+      throw new Ring0Error("token is required for OIDC token exchange", {
+        code: "invalid_argument",
+      });
+    }
+    const payload = stripUndefined({
+      binding_id: req.binding_id.trim(),
+      token: req.token,
+      ttl_secs: req.ttl_secs,
+    });
+    return this._request<OidcTokenExchangeResponse>("POST", "/auth/oidc/exchange", {
+      body: payload,
+      auth: false,
+      signal,
+    });
   }
 }
 
