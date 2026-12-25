@@ -2716,8 +2716,8 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
       }
       assert.equal(
         catalog.tools.length,
-        212,
-        `expected 212 canonical MCP tools in contracts/mcp/tools.json, got ${catalog.tools.length}`,
+        215,
+        `expected 215 canonical MCP tools in contracts/mcp/tools.json, got ${catalog.tools.length}`,
       );
       assert.deepEqual(
         missing,
@@ -6470,5 +6470,77 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
       () => client.exchangeOidcToken({ token: "eyJ.upstream.jwt" } as any),
       (err: unknown) => err instanceof Ring0Error && err.code === "invalid_argument",
     );
+  });
+
+  it("supports sleep_ttl_secs lifecycle options and API key grace rotation, disable/enable, and usage", async () => {
+    const calls: Array<{ method: string; path: string; body: any }> = [];
+    const client = new Ring0Client({
+      apiUrl: "https://api.ring0.test",
+      apiKey: "r0_live_test",
+      fetch: async (input, init) => {
+        const url = new URL(String(input));
+        const method = init?.method ?? "GET";
+        const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+        calls.push({ method, path: url.pathname, body });
+        if (url.pathname === "/api/v1/sandboxes" && method === "POST") {
+          return new Response(
+            JSON.stringify({ id: "sbx-ttl", size: "micro", region: "us-east", state: "running", nested_kvm: false, generation: 1, node_id: "n1", ssh_command: "", preview_base_url: "", idle_hibernate_secs: 1800, hard_ttl_secs: 86400, sleep_ttl_secs: 7200, last_state_change_unix: 100, created_at: "2026-01-01T00:00:00Z" }),
+            { status: 201 },
+          );
+        }
+        if (url.pathname === "/api/v1/sandboxes/sbx-ttl/hibernate") {
+          return new Response(
+            JSON.stringify({ sandbox: { id: "sbx-ttl", state: "hibernated", sleep_ttl_secs: 3600, sleep_expires_at_unix: 1700003600 }, snapshot_id: "snap-1", snapshot_ms: 100, local_nvme_mib: 10, r2_zstd_mib: 0 }),
+            { status: 200 },
+          );
+        }
+        if (url.pathname === "/api/v1/api-keys/k-1/rotate") {
+          return new Response(
+            JSON.stringify({ id: "k-1", org_id: "org-1", name: "ci", key: "r0_live_new", key_prefix: "r0_live_new", previous_key_prefix: "r0_live_old", previous_key_expires_at: "2026-01-02T00:00:00Z", grace_period_secs: 3600, rotated_at: "2026-01-01T00:00:00Z", scopes: ["sandboxes:read"], active: true }),
+            { status: 200 },
+          );
+        }
+        if (url.pathname === "/api/v1/api-keys/k-1" && method === "PATCH") {
+          return new Response(
+            JSON.stringify({ id: "k-1", org_id: "org-1", name: "paused", key_prefix: "r0_live_new", active: false, disabled_at: "2026-01-01T00:05:00Z" }),
+            { status: 200 },
+          );
+        }
+        if (url.pathname === "/api/v1/api-keys/k-1/usage") {
+          return new Response(
+            JSON.stringify({ id: "k-1", org_id: "org-1", name: "paused", key_prefix: "r0_live_new", active: false, created_at: "2026-01-01T00:00:00Z", request_count: 14, previous_key_request_count: 3, observed_scopes: ["sandboxes:read"], recent_audit_events_count: 2, recent_actions: { "api_key.rotated": 1 } }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ id: "sbx-ttl", sleep_ttl_secs: 0 }), { status: 200 });
+      },
+    });
+
+    const created = await client.createSandbox({ size: "micro", sleep_ttl_secs: 7200 });
+    assert.equal(created.sleep_ttl_secs, 7200);
+    await client.updateSandbox("sbx-ttl", { sleep_ttl_secs: 0 });
+    const hib = await client.hibernateSandbox("sbx-ttl", { sleep_ttl_secs: 3600 });
+    assert.equal(hib.sandbox.sleep_expires_at_unix, 1700003600);
+    await client.forkSandbox("sbx-ttl", { sleep_ttl_secs: 1800 });
+
+    const rotated = await client.rotateApiKey("k-1", { grace_period_secs: 3600, expires_in_days: 90 });
+    assert.equal(rotated.key, "r0_live_new");
+    assert.equal(rotated.previous_key_prefix, "r0_live_old");
+    assert.equal(rotated.grace_period_secs, 3600);
+
+    const disabled = await client.updateApiKey("k-1", { enabled: false, name: "paused" });
+    assert.equal(disabled.active, false);
+    assert.equal(disabled.disabled_at, "2026-01-01T00:05:00Z");
+
+    const usage = await client.getApiKeyUsage("k-1");
+    assert.equal(usage.request_count, 14);
+    assert.equal(usage.previous_key_request_count, 3);
+    assert.equal(usage.recent_actions["api_key.rotated"], 1);
+
+    assert.equal(calls.find((c) => c.path === "/api/v1/sandboxes" && c.method === "POST")?.body.sleep_ttl_secs, 7200);
+    assert.equal(calls.find((c) => c.path === "/api/v1/sandboxes/sbx-ttl/hibernate")?.body.sleep_ttl_secs, 3600);
+    assert.equal(calls.find((c) => c.path === "/api/v1/sandboxes/sbx-ttl/fork")?.body.sleep_ttl_secs, 1800);
+    assert.equal(calls.find((c) => c.path === "/api/v1/api-keys/k-1/rotate")?.body.grace_period_secs, 3600);
+    assert.equal(calls.find((c) => c.path === "/api/v1/api-keys/k-1" && c.method === "PATCH")?.body.enabled, false);
   });
 });

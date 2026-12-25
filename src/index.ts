@@ -602,6 +602,8 @@ export interface CreateSandboxRequest {
   on_conflict?: SandboxConflictPolicy;
   /** Optional advance warning lead time in seconds before hard_ttl_secs or idle_hibernate_secs triggers a webhook. */
   ttl_warning_secs?: number;
+  /** Optional opt-in auto-delete retention timer in seconds while hibernated (60 to 31536000; 0 clears to indefinite). */
+  sleep_ttl_secs?: number;
   /** Optional indexed key-value labels (up to 32 entries) for filtering and cost attribution. */
   labels?: Record<string, string>;
   /** Caller-generated idempotency key (sent via `Idempotency-Key` header; 24h retention). */
@@ -708,6 +710,8 @@ export interface UpdateSandboxRequest {
   pre_hibernate_grace_secs?: number;
   pre_delete_grace_secs?: number;
   ttl_warning_secs?: number;
+  /** Updated opt-in auto-delete retention timer in seconds while hibernated (0 clears to indefinite; 60 to 31536000). */
+  sleep_ttl_secs?: number;
   /** Replaces the sandbox key-value labels when provided (pass `{}` to clear all labels). */
   labels?: Record<string, string>;
 }
@@ -856,6 +860,8 @@ export interface Sandbox {
   ephemeral?: boolean;
   external_id?: string | null;
   ttl_warning_secs?: number | null;
+  sleep_ttl_secs?: number | null;
+  sleep_expires_at_unix?: number | null;
   labels?: Record<string, string>;
   preview_ports?: PreviewPortView[];
   last_state_change_unix: number;
@@ -1017,6 +1023,8 @@ export interface DebugGhaJobResponse {
 export interface HibernateRequest {
   archive?: boolean;
   upload_to_r2?: boolean;
+  /** Optional override for hibernated retention auto-delete timer in seconds (0 clears to indefinite). */
+  sleep_ttl_secs?: number;
 }
 
 export interface HibernateResponse {
@@ -1046,6 +1054,8 @@ export interface ForkRequest {
   from_checkpoint_id?: string;
   /** Zero-retention ephemeral mode for the forked child (default: false; promotes ephemeral source when false). */
   ephemeral?: boolean;
+  /** Optional auto-delete retention timer in seconds while hibernated (0 clears to indefinite; omit to inherit from source). */
+  sleep_ttl_secs?: number;
   /** Optional key-value label overrides merged onto inherited source sandbox labels. */
   labels?: Record<string, string>;
   /** Caller-generated idempotency key (sent via `Idempotency-Key` header; 24h retention). */
@@ -1863,6 +1873,13 @@ export interface ApiKeyView {
   expires_at?: string | null;
   expires_at_unix?: number | null;
   revoked_at?: string | null;
+  disabled_at?: string | null;
+  rotated_at?: string | null;
+  previous_key_prefix?: string | null;
+  previous_key_expires_at?: string | null;
+  request_count?: number;
+  previous_key_request_count?: number;
+  previous_key_last_used_at?: string | null;
   last_used_at?: string | null;
   auto_scope_mode?: ApiKeyAutoScopeMode;
   auto_scope_window_days?: number | null;
@@ -1930,6 +1947,60 @@ export interface UpdateApiKeyScopesRequest {
   scopes?: string[];
   add_scopes?: string[];
   remove_scopes?: string[];
+}
+
+export interface RotateApiKeyRequest {
+  /** Overlap window in seconds during which the previous secret remains valid (0 = immediate cutover, up to 604800; default 86400). */
+  grace_period_secs?: number;
+  /** Optional updated expiration in days from now (preserves existing expiration if omitted). */
+  expires_in_days?: number;
+}
+
+export interface ApiKeyRotatedView {
+  id: string;
+  org_id: string;
+  name: string;
+  key: string;
+  key_prefix: string;
+  previous_key_prefix?: string | null;
+  previous_key_expires_at?: string | null;
+  grace_period_secs: number;
+  rotated_at: string;
+  scopes: string[];
+  sandbox_ids?: string[] | null;
+  active: boolean;
+  expires_at?: string | null;
+}
+
+export interface UpdateApiKeyRequest {
+  /** Set false to immediately pause the key and its attenuated children, or true to re-enable. */
+  enabled?: boolean;
+  /** Optional updated display label. */
+  name?: string;
+}
+
+export interface ApiKeyUsageView {
+  id: string;
+  org_id: string;
+  name: string;
+  key_prefix: string;
+  active: boolean;
+  created_at: string;
+  expires_at?: string | null;
+  revoked_at?: string | null;
+  disabled_at?: string | null;
+  rotated_at?: string | null;
+  previous_key_prefix?: string | null;
+  previous_key_expires_at?: string | null;
+  request_count: number;
+  previous_key_request_count: number;
+  last_used_at?: string | null;
+  previous_key_last_used_at?: string | null;
+  observed_scopes: string[];
+  last_denied_scope?: string | null;
+  last_denied_at?: string | null;
+  recent_audit_events_count: number;
+  recent_actions: Record<string, number>;
 }
 
 export interface OrgSummaryView {
@@ -3966,6 +4037,7 @@ function buildSandboxCreateBody(
     external_id: req.external_id,
     ...(options.includeCreateOnly ? { on_conflict: req.on_conflict } : {}),
     ttl_warning_secs: req.ttl_warning_secs,
+    sleep_ttl_secs: req.sleep_ttl_secs,
     labels: req.labels,
   });
 }
@@ -4839,6 +4911,7 @@ export class Ring0Client {
       pre_hibernate_grace_secs: patch.pre_hibernate_grace_secs,
       pre_delete_grace_secs: patch.pre_delete_grace_secs,
       ttl_warning_secs: patch.ttl_warning_secs,
+      sleep_ttl_secs: patch.sleep_ttl_secs,
       labels: patch.labels,
     });
     return this._request<Sandbox>("PATCH", `/sandboxes/${encodePathSegment(id)}`, {
@@ -4881,6 +4954,7 @@ export class Ring0Client {
   ): Promise<HibernateResponse> {
     const payload = stripUndefined({
       upload_to_r2: opts.archive ?? opts.upload_to_r2,
+      sleep_ttl_secs: opts.sleep_ttl_secs,
     });
     const hasBody = Object.keys(payload).length > 0;
     return this._request<HibernateResponse>(
@@ -4991,6 +5065,7 @@ export class Ring0Client {
       network_policy: opts.network_policy,
       from_checkpoint_id: opts.from_checkpoint_id,
       ephemeral: opts.ephemeral,
+      sleep_ttl_secs: opts.sleep_ttl_secs,
       labels: opts.labels,
     });
     const hasBody = Object.keys(payload).length > 0;
@@ -6111,6 +6186,35 @@ export class Ring0Client {
     });
     return this._request<ApiKeyView>("PATCH", `/api-keys/${encodePathSegment(id)}/scopes`, {
       body: payload,
+    });
+  }
+
+  /** PATCH /api/v1/api-keys/{id} */
+  async updateApiKey(id: string, req: UpdateApiKeyRequest): Promise<ApiKeyView> {
+    const payload = stripUndefined({
+      enabled: req.enabled,
+      name: req.name,
+    });
+    return this._request<ApiKeyView>("PATCH", `/api-keys/${encodePathSegment(id)}`, {
+      body: payload,
+    });
+  }
+
+  /** POST /api/v1/api-keys/{id}/rotate */
+  async rotateApiKey(id: string, req: RotateApiKeyRequest = {}): Promise<ApiKeyRotatedView> {
+    const payload = stripUndefined({
+      grace_period_secs: req.grace_period_secs,
+      expires_in_days: req.expires_in_days,
+    });
+    return this._request<ApiKeyRotatedView>("POST", `/api-keys/${encodePathSegment(id)}/rotate`, {
+      body: payload,
+    });
+  }
+
+  /** GET /api/v1/api-keys/{id}/usage */
+  async getApiKeyUsage(id: string): Promise<ApiKeyUsageView> {
+    return this._request<ApiKeyUsageView>("GET", `/api-keys/${encodePathSegment(id)}/usage`, {
+      retry: true,
     });
   }
 
