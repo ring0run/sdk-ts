@@ -6543,4 +6543,25 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
     assert.equal(calls.find((c) => c.path === "/api/v1/api-keys/k-1/rotate")?.body.grace_period_secs, 3600);
     assert.equal(calls.find((c) => c.path === "/api/v1/api-keys/k-1" && c.method === "PATCH")?.body.enabled, false);
   });
+
+  it("deleteSnapshot percent-encodes slash-delimited snapshot IDs and blocks traversal", async () => {
+    const urls: string[] = [];
+    const client = new Ring0Client({
+      apiUrl: "http://127.0.0.1:18080",
+      apiKey: "ring0_test_key",
+      fetch: async (input) => {
+        urls.push(String(input));
+        return new Response(null, { status: 204 });
+      },
+    });
+    const fullId = "ring0/user-snapshots/sbx-6aef061462-29230465@capy-snap-v1";
+    await client.deleteSnapshot(fullId);
+    assert.equal(
+      urls[0],
+      `http://127.0.0.1:18080/api/v1/snapshots/${encodeURIComponent(fullId)}`,
+    );
+    await assert.rejects(() => client.deleteSnapshot("ring0/../etc/passwd"), /invalid_argument|traversal/i);
+    await assert.rejects(() => client.deleteSnapshot("/leading/slash"), /invalid_argument|disallowed/i);
+    await assert.rejects(() => client.deleteSnapshot("ring0//double"), /invalid_argument|empty/i);
+  });
 });

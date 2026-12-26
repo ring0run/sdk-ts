@@ -4091,6 +4091,53 @@ function encodePathSegment(value: unknown, name = "path segment"): string {
   return encodeURIComponent(validatePathSegment(name, value));
 }
 
+/**
+ * Validate a snapshot identifier (which may be a slash-delimited dataset snapshot path such as
+ * `ring0/user-snapshots/sbx-abc@label`) before percent-encoding it into a single URL segment.
+ */
+export function validateSnapshotId(value: unknown, name = "snapshotId"): string {
+  if (value === undefined || value === null) {
+    throw new Ring0Error(`${name} is required`, { code: "invalid_argument" });
+  }
+  if (typeof value !== "string") {
+    throw new Ring0Error(`Invalid ${name}: expected string`, { code: "invalid_argument" });
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed !== value) {
+    throw new Ring0Error(`Invalid ${name}: must not be empty or have surrounding whitespace`, {
+      code: "invalid_argument",
+    });
+  }
+  if (
+    value.startsWith("/") ||
+    value.endsWith("/") ||
+    value.includes("\\") ||
+    value.includes("?") ||
+    value.includes("#") ||
+    /\s/.test(value) ||
+    CONTROL_CHAR_RE.test(value) ||
+    ENCODED_TRAVERSAL_RE.test(value)
+  ) {
+    throw new Ring0Error(
+      `Invalid ${name}: contains disallowed separator, whitespace, control, or encoded traversal characters`,
+      { code: "invalid_argument" },
+    );
+  }
+  for (const part of value.split("/")) {
+    if (!part || part === "." || part === "..") {
+      throw new Ring0Error(
+        `Invalid ${name}: path traversal or empty segments are not allowed`,
+        { code: "invalid_argument" },
+      );
+    }
+  }
+  return value;
+}
+
+function encodeSnapshotId(value: unknown, name = "snapshotId"): string {
+  return encodeURIComponent(validateSnapshotId(value, name));
+}
+
 function stripUndefined(obj: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(obj)) {
@@ -5923,7 +5970,7 @@ export class Ring0Client {
 
   /** DELETE /api/v1/snapshots/{snapshot_id} (204 No Content) */
   async deleteSnapshot(snapshotId: string, signal?: AbortSignal): Promise<void> {
-    await this._request<void>("DELETE", `/snapshots/${encodePathSegment(snapshotId)}`, {
+    await this._request<void>("DELETE", `/snapshots/${encodeSnapshotId(snapshotId)}`, {
       responseType: "empty",
       signal,
       retry: true,
