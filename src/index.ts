@@ -591,6 +591,8 @@ export interface CreateSandboxRequest {
   env_vars?: Record<string, string>;
   /** Optional org vault secrets to attach server-side with random 256-bit guest placeholders. */
   secrets?: SandboxSecretAttachSpec[];
+  /** Optional one-flag managed credential packs (e.g. `["github:ro", "npm:ro", "oci:ro"]`). */
+  credential_packs?: string[];
   secret_files?: SecretFileSpec[];
   setup_script?: string;
   ssh_authorized_keys?: string[];
@@ -3497,6 +3499,38 @@ export interface ConsoleOverview {
   recent_audit_logs: AuditLogRecord[];
 }
 
+export type CredentialPackSource = "github_app" | "vault_secret" | "unconfigured";
+
+export interface CredentialPackDiscoveryItem {
+  id: string;
+  name: string;
+  modes: string[];
+  default_mode: string;
+  supports_scope: boolean;
+  scope_hint?: string | null;
+  domains: string[];
+  env_vars: string[];
+  ready: boolean;
+  source: CredentialPackSource | string;
+  source_detail?: string | null;
+  missing_setup_hint?: string | null;
+  examples: string[];
+}
+
+export interface CredentialPacksDiscoveryResponse {
+  packs: CredentialPackDiscoveryItem[];
+}
+
+export type GitHubActionsOnboardingScope = "repo" | "org_runner_group";
+
+export type GitHubActionsSkipCode =
+  | "public_repo_disabled"
+  | "fork_pr_blocked"
+  | "pull_request_target_blocked"
+  | "actor_not_allowlisted"
+  | "label_mismatch"
+  | "runner_group_mismatch";
+
 export interface GitHubActionsIntegration {
   id: string;
   org_id?: string;
@@ -3514,6 +3548,9 @@ export interface GitHubActionsIntegration {
   cache_snapshot_id?: string | null;
   enable_nested_kvm: boolean;
   runner_group_id?: number | null;
+  runner_group_name?: string | null;
+  onboarding_scope?: GitHubActionsOnboardingScope | string;
+  allowed_github_actors?: string[];
   runner_version?: string | null;
   auto_terminate_on_complete: boolean;
   freeze_on_failure?: boolean;
@@ -3557,6 +3594,8 @@ export interface GitHubActionsJob {
   has_logs?: boolean;
   error?: string | null;
   error_message?: string | null;
+  skip_code?: GitHubActionsSkipCode | string | null;
+  refusal_reason?: string | null;
   debug_receipt_id?: string | null;
   debug_artifact_id?: string | null;
   queued_at?: string | null;
@@ -3606,6 +3645,9 @@ export interface CreateGitHubActionsIntegrationRequest {
   cache_snapshot_id?: string;
   enable_nested_kvm?: boolean;
   runner_group_id?: number;
+  runner_group_name?: string;
+  onboarding_scope?: GitHubActionsOnboardingScope;
+  allowed_github_actors?: string[];
   runner_version?: string;
   auto_terminate_on_complete?: boolean;
   freeze_on_failure?: boolean;
@@ -3640,6 +3682,9 @@ export interface UpdateGitHubActionsIntegrationRequest {
   cache_snapshot_id?: string | null;
   enable_nested_kvm?: boolean;
   runner_group_id?: number | null;
+  runner_group_name?: string | null;
+  onboarding_scope?: GitHubActionsOnboardingScope;
+  allowed_github_actors?: string[];
   runner_version?: string | null;
   auto_terminate_on_complete?: boolean;
   freeze_on_failure?: boolean;
@@ -3741,6 +3786,9 @@ export interface LinkGitHubAppInstallationRequest {
   cache_snapshot_id?: string;
   enable_nested_kvm?: boolean;
   runner_group_id?: number;
+  runner_group_name?: string;
+  onboarding_scope?: GitHubActionsOnboardingScope;
+  allowed_github_actors?: string[];
   runner_version?: string;
   auto_terminate_on_complete?: boolean;
   allow_public_repos?: boolean;
@@ -4040,6 +4088,7 @@ function buildSandboxCreateBody(
     pre_delete_grace_secs: req.pre_delete_grace_secs,
     env_vars: req.env_vars,
     secrets: req.secrets,
+    credential_packs: req.credential_packs,
     secret_files: req.secret_files,
     setup_script: req.setup_script,
     ssh_authorized_keys: req.ssh_authorized_keys,
@@ -6054,6 +6103,11 @@ export class Ring0Client {
   // Encrypted Organization Secrets Vault
   // -------------------------------------------------------------------------
 
+  /** GET /api/v1/credential-packs */
+  async listCredentialPacks(signal?: AbortSignal): Promise<CredentialPacksDiscoveryResponse> {
+    return this._request<CredentialPacksDiscoveryResponse>("GET", "/credential-packs", { signal });
+  }
+
   /** GET /api/v1/secrets */
   async listSecrets(): Promise<SecretView[]> {
     const data = await this._request<SecretView[] | SecretsListResponse>("GET", "/secrets");
@@ -6823,6 +6877,9 @@ export class Ring0Client {
       cache_snapshot_id: req.cache_snapshot_id,
       enable_nested_kvm: req.enable_nested_kvm,
       runner_group_id: req.runner_group_id,
+      runner_group_name: req.runner_group_name,
+      onboarding_scope: req.onboarding_scope,
+      allowed_github_actors: req.allowed_github_actors,
       runner_version: req.runner_version,
       auto_terminate_on_complete: req.auto_terminate_on_complete,
       freeze_on_failure: req.freeze_on_failure,
@@ -6876,6 +6933,9 @@ export class Ring0Client {
       cache_snapshot_id: req.cache_snapshot_id,
       enable_nested_kvm: req.enable_nested_kvm,
       runner_group_id: req.runner_group_id,
+      runner_group_name: req.runner_group_name,
+      onboarding_scope: req.onboarding_scope,
+      allowed_github_actors: req.allowed_github_actors,
       runner_version: req.runner_version,
       auto_terminate_on_complete: req.auto_terminate_on_complete,
       freeze_on_failure: req.freeze_on_failure,
@@ -7135,6 +7195,9 @@ export class Ring0Client {
       cache_snapshot_id: req.cache_snapshot_id,
       enable_nested_kvm: req.enable_nested_kvm,
       runner_group_id: req.runner_group_id,
+      runner_group_name: req.runner_group_name,
+      onboarding_scope: req.onboarding_scope,
+      allowed_github_actors: req.allowed_github_actors,
       runner_version: req.runner_version,
       auto_terminate_on_complete: req.auto_terminate_on_complete,
       allow_public_repos: req.allow_public_repos,

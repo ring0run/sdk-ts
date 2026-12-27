@@ -2716,8 +2716,8 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
       }
       assert.equal(
         catalog.tools.length,
-        215,
-        `expected 215 canonical MCP tools in contracts/mcp/tools.json, got ${catalog.tools.length}`,
+        216,
+        `expected 216 canonical MCP tools in contracts/mcp/tools.json, got ${catalog.tools.length}`,
       );
       assert.deepEqual(
         missing,
@@ -6746,5 +6746,121 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
     assert.equal(rotated.secret_kind, "oauth2_refresh");
     assert.equal(rotated.version, 2);
     assert.equal(calls[1].body?.secret_kind, "oauth2_refresh");
+  });
+
+  it("supports Wave 5.4 managed credential packs discovery/attach and GHA actor allowlist + org runner-group onboarding", async () => {
+    const calls: Array<{ method: string; path: string; body: Record<string, unknown> }> = [];
+    const client = new Ring0Client({
+      apiUrl: "http://127.0.0.1:18080",
+      apiKey: "ring0_test_key",
+      fetch: async (input, init) => {
+        const url = new URL(String(input));
+        const method = init?.method ?? "GET";
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        calls.push({ method, path: url.pathname, body });
+        if (url.pathname === "/api/v1/credential-packs") {
+          return new Response(
+            JSON.stringify({
+              packs: [
+                {
+                  id: "github",
+                  name: "GitHub",
+                  modes: ["ro", "rw"],
+                  default_mode: "ro",
+                  supports_scope: true,
+                  domains: ["api.github.com", "github.com"],
+                  env_vars: ["GH_TOKEN", "GITHUB_TOKEN"],
+                  ready: true,
+                  source: "github_app",
+                  examples: ["github:ro", "github:rw"],
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.pathname === "/api/v1/sandboxes" && method === "POST") {
+          return new Response(JSON.stringify({ id: "sbx-packs", state: "running" }), { status: 201 });
+        }
+        if (url.pathname === "/api/v1/integrations/github-actions" && method === "POST") {
+          return new Response(
+            JSON.stringify({
+              id: "gha-w5",
+              name: "Org Group CI",
+              scope: "org",
+              owner: "acme",
+              onboarding_scope: "org_runner_group",
+              runner_group_name: "ring0-ci",
+              allowed_github_actors: ["alice", "bob"],
+              default_size: "default",
+              required_labels: ["ring0"],
+              enable_nested_kvm: false,
+              auto_terminate_on_complete: true,
+              enabled: true,
+              webhook_url: "https://api.ring0.run/api/v1/integrations/github-actions/gha-w5/webhook",
+              webhook_secret: "whsec_123",
+            }),
+            { status: 201 },
+          );
+        }
+        if (url.pathname === "/api/v1/integrations/github-actions/gha-w5" && method === "PATCH") {
+          return new Response(
+            JSON.stringify({
+              id: "gha-w5",
+              name: "Org Group CI",
+              scope: "org",
+              owner: "acme",
+              onboarding_scope: "org_runner_group",
+              runner_group_name: "ring0-ci",
+              allowed_github_actors: ["alice"],
+              default_size: "default",
+              required_labels: ["ring0"],
+              enable_nested_kvm: false,
+              auto_terminate_on_complete: true,
+              enabled: true,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      },
+    });
+
+    const discovery = await client.listCredentialPacks();
+    assert.equal(discovery.packs.length, 1);
+    assert.equal(discovery.packs[0].ready, true);
+    assert.equal(discovery.packs[0].source, "github_app");
+
+    await client.createSandbox({
+      size: "micro",
+      credential_packs: ["github:ro:acme/app", "npm:ro", "oci:ro:ghcr.io"],
+    });
+    const createdGha = await client.createGitHubActionsIntegration({
+      name: "Org Group CI",
+      scope: "org",
+      owner: "acme",
+      onboarding_scope: "org_runner_group",
+      runner_group_name: "ring0-ci",
+      allowed_github_actors: ["alice", "bob"],
+    });
+    assert.equal(createdGha.integration.onboarding_scope, "org_runner_group");
+    assert.deepEqual(createdGha.integration.allowed_github_actors, ["alice", "bob"]);
+
+    const updatedGha = await client.updateGitHubActionsIntegration("gha-w5", {
+      allowed_github_actors: ["alice"],
+      onboarding_scope: "org_runner_group",
+      runner_group_name: "ring0-ci",
+    });
+    assert.deepEqual(updatedGha.integration.allowed_github_actors, ["alice"]);
+
+    assert.deepEqual(
+      calls.find((c) => c.path === "/api/v1/sandboxes" && c.method === "POST")?.body.credential_packs,
+      ["github:ro:acme/app", "npm:ro", "oci:ro:ghcr.io"],
+    );
+    assert.equal(
+      calls.find((c) => c.path === "/api/v1/integrations/github-actions" && c.method === "POST")?.body
+        .onboarding_scope,
+      "org_runner_group",
+    );
   });
 });
