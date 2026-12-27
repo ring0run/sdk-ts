@@ -6564,4 +6564,114 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
     await assert.rejects(() => client.deleteSnapshot("/leading/slash"), /invalid_argument|disallowed/i);
     await assert.rejects(() => client.deleteSnapshot("ring0//double"), /invalid_argument|empty/i);
   });
+
+  it("forwards Idempotency-Key and enables retry on recoverSandbox and all idempotency_key methods", async () => {
+    const seenHeaders: Array<{ path: string; key: string | null }> = [];
+    let recoverAttempts = 0;
+    const client = new Ring0Client({
+      apiUrl: "http://127.0.0.1:18080",
+      apiKey: "ring0_test_key",
+      retryAttempts: 2,
+      retryBaseMs: 1,
+      fetch: async (input, init) => {
+        const url = new URL(String(input));
+        const headers = new Headers(init?.headers);
+        seenHeaders.push({ path: url.pathname, key: headers.get("Idempotency-Key") });
+        if (url.pathname === "/api/v1/sandboxes/sbx-1/recover") {
+          recoverAttempts += 1;
+          if (recoverAttempts === 1) {
+            return new Response(JSON.stringify({ error: "bad_gateway", message: "retry" }), {
+              status: 502,
+            });
+          }
+          return new Response(
+            JSON.stringify({ id: "sbx-rec-idem", name: "rec", state: "running", size: "small", region: "us-east" }),
+            { status: 200 },
+          );
+        }
+        if (url.pathname === "/api/v1/sandboxes") {
+          return new Response(
+            JSON.stringify({ id: "sbx-c", state: "running", size: "small", region: "us-east" }),
+            { status: 201 },
+          );
+        }
+        if (url.pathname === "/api/v1/sandboxes/sbx-1/fork") {
+          return new Response(
+            JSON.stringify({ id: "sbx-f", state: "running", size: "small", region: "us-east" }),
+            { status: 201 },
+          );
+        }
+        if (url.pathname === "/api/v1/sandboxes/sbx-1/commands") {
+          return new Response(
+            JSON.stringify({ exit_code: 0, stdout: "", stderr: "", duration_ms: 1, truncated: false, timed_out: false }),
+            { status: 200 },
+          );
+        }
+        if (url.pathname === "/api/v1/sandboxes/sbx-1/runs") {
+          return new Response(
+            JSON.stringify({ id: "run-1", sandbox_id: "sbx-1", cmd: "echo ok", state: "queued" }),
+            { status: 202 },
+          );
+        }
+        return new Response(
+          JSON.stringify({ id: "inv-1", procedure_id: "p1", revision: 1, status: "running", input: {} }),
+          { status: 200 },
+        );
+      },
+    });
+
+    const recovered = await client.recoverSandbox("sbx-1", {
+      snapshot_id: "snap-1",
+      name: "rec",
+      idempotency_key: "idem-recover-1",
+    });
+    assert.equal(recovered.id, "sbx-rec-idem");
+    assert.equal(recoverAttempts, 2);
+
+    await client.createSandbox({ idempotency_key: "idem-create-1" });
+    await client.forkSandbox("sbx-1", { idempotency_key: "idem-fork-1" });
+    await client.exec("sbx-1", { cmd: "echo ok", idempotency_key: "idem-exec-1" });
+    await client.startRun("sbx-1", { cmd: "echo ok", idempotency_key: "idem-run-1" });
+    await client.invokeProcedure("p1", { input: {}, idempotency_key: "idem-proc-1" });
+
+    assert.deepEqual(seenHeaders, [
+      { path: "/api/v1/sandboxes/sbx-1/recover", key: "idem-recover-1" },
+      { path: "/api/v1/sandboxes/sbx-1/recover", key: "idem-recover-1" },
+      { path: "/api/v1/sandboxes", key: "idem-create-1" },
+      { path: "/api/v1/sandboxes/sbx-1/fork", key: "idem-fork-1" },
+      { path: "/api/v1/sandboxes/sbx-1/commands", key: "idem-exec-1" },
+      { path: "/api/v1/sandboxes/sbx-1/runs", key: "idem-run-1" },
+      { path: "/api/v1/procedures/p1/invoke", key: "idem-proc-1" },
+    ]);
+  });
+
+  it("refuses keyless exchangeOidcToken over non-loopback plaintext HTTP and rejects out-of-range 127.x octets", async () => {
+    let fetchCalled = false;
+    const keylessHttp = new Ring0Client({
+      apiUrl: "http://api.example.com",
+      apiKey: "",
+      fetch: async () => {
+        fetchCalled = true;
+        return new Response("{}", { status: 200 });
+      },
+    });
+    await assert.rejects(
+      () => keylessHttp.exchangeOidcToken({ binding_id: "oidc-1", token: "eyJ.jwt.token" }),
+      (err: unknown) => err instanceof Ring0Error && err.code === "insecure_api_url",
+    );
+    assert.equal(fetchCalled, false);
+
+    assert.throws(
+      () => new Ring0Client({ apiUrl: "http://127.example.com", apiKey: "r0_live_secret" }),
+      (err: unknown) => err instanceof Ring0Error && err.code === "insecure_api_url",
+    );
+    assert.throws(
+      () => new Ring0Client({ apiUrl: "http://127.0.0.1.attacker.tld", apiKey: "r0_live_secret" }),
+      (err: unknown) => err instanceof Ring0Error && err.code === "insecure_api_url",
+    );
+    assert.throws(
+      () => new Ring0Client({ apiUrl: "http://127.999.0.1", apiKey: "r0_live_secret" }),
+      (err: unknown) => err instanceof Ring0Error && err.code === "invalid_api_url",
+    );
+  });
 });

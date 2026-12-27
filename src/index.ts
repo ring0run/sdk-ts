@@ -3950,6 +3950,7 @@ interface InternalRequestOptions {
   query?: Record<string, string | number | boolean | readonly string[] | undefined>;
   headers?: Record<string, string>;
   auth?: boolean;
+  requireSecureTransport?: boolean;
   responseType?: "json" | "bytes" | "empty" | "raw";
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -3998,7 +3999,12 @@ function normalizeEdgeBase(url?: string): string {
 function isLoopbackHost(hostname?: string): boolean {
   if (!hostname) return false;
   const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  return h === "localhost" || h === "::1" || /^127(?:\.\d{1,3}){3}$/.test(h);
+  if (h === "localhost" || h === "::1") return true;
+  if (!/^127(?:\.\d{1,3}){3}$/.test(h)) return false;
+  return h.split(".").every((part) => {
+    const n = Number(part);
+    return Number.isInteger(n) && n >= 0 && n <= 255;
+  });
 }
 
 function buildSandboxCreateBody(
@@ -4333,6 +4339,8 @@ export class Ring0Client {
   readonly retryBaseMs: number;
   readonly maxRetryDelayMs: number;
   readonly otelEnabled: boolean;
+  private readonly _allowInsecureHttp: boolean;
+  private readonly _parsedApiUrl: URL;
   private readonly _traceparent?: string | (() => string | null | undefined);
   private readonly _tracer?: Ring0TracerHook;
   private readonly _fetch: typeof globalThis.fetch;
@@ -4343,24 +4351,16 @@ export class Ring0Client {
     this.apiUrl = normalizeApiBase(options.apiUrl ?? env.RING0_API_URL ?? DEFAULT_API_URL);
     this.edgeUrl = normalizeEdgeBase(options.edgeUrl ?? env.RING0_EDGE_URL ?? DEFAULT_EDGE_URL);
     this.apiKey = options.apiKey ?? env.RING0_API_KEY ?? "";
-    let parsedApiUrl: URL;
+    this._allowInsecureHttp = Boolean(options.allowInsecureHttp);
     try {
-      parsedApiUrl = new URL(this.apiUrl);
+      this._parsedApiUrl = new URL(this.apiUrl);
     } catch {
       throw new Ring0Error(`Invalid Ring0 API URL: ${this.apiUrl}`, {
         code: "invalid_api_url",
       });
     }
-    if (
-      this.apiKey &&
-      !options.allowInsecureHttp &&
-      parsedApiUrl.protocol !== "https:" &&
-      !(parsedApiUrl.protocol === "http:" && isLoopbackHost(parsedApiUrl.hostname))
-    ) {
-      throw new Ring0Error(
-        `Refusing to send API key over non-loopback plaintext HTTP URL: ${this.apiUrl}`,
-        { code: "insecure_api_url" },
-      );
+    if (this.apiKey) {
+      this._assertSecureTransport("API key");
     }
     this.timeoutMs = options.timeoutMs ?? 60_000;
     this.retryAttempts = Math.max(1, options.retryAttempts ?? 3);
@@ -4396,6 +4396,19 @@ export class Ring0Client {
     return `${this.edgeUrl}/s/${encodePathSegment(sandboxId)}/${port}${cleanSubpath}`;
   }
 
+  private _assertSecureTransport(credentialKind = "credentials"): void {
+    if (
+      !this._allowInsecureHttp &&
+      this._parsedApiUrl.protocol !== "https:" &&
+      !(this._parsedApiUrl.protocol === "http:" && isLoopbackHost(this._parsedApiUrl.hostname))
+    ) {
+      throw new Ring0Error(
+        `Refusing to send ${credentialKind} over non-loopback plaintext HTTP URL: ${this.apiUrl}`,
+        { code: "insecure_api_url" },
+      );
+    }
+  }
+
   private async _request<T = unknown>(
     method: string,
     path: string,
@@ -4406,6 +4419,7 @@ export class Ring0Client {
       query,
       headers: extraHeaders = {},
       auth = true,
+      requireSecureTransport = false,
       responseType = "json",
       timeoutMs = this.timeoutMs,
       signal,
@@ -4438,6 +4452,12 @@ export class Ring0Client {
     }
     if (auth && this.apiKey) {
       headers["Authorization"] = `Bearer ${this.apiKey}`;
+    }
+    if (
+      requireSecureTransport ||
+      Object.keys(headers).some((k) => k.toLowerCase() === "authorization")
+    ) {
+      this._assertSecureTransport(requireSecureTransport ? "OIDC token" : "credentials");
     }
 
     const explicitTpKey = Object.keys(headers).find((k) => k.toLowerCase() === "traceparent");
@@ -5182,13 +5202,21 @@ export class Ring0Client {
   }
 
   /** POST /api/v1/sandboxes/{id}/recover */
-  async recoverSandbox(id: string, req: RecoverSandboxRequest): Promise<Sandbox> {
+  async recoverSandbox(
+    id: string,
+    req: RecoverSandboxRequest,
+    signal?: AbortSignal,
+  ): Promise<Sandbox> {
     const payload = stripUndefined({
       snapshot_id: req.snapshot_id,
       name: req.name,
     });
+    const headers = req.idempotency_key ? { "Idempotency-Key": req.idempotency_key } : undefined;
     return this._request<Sandbox>("POST", `/sandboxes/${encodePathSegment(id)}/recover`, {
       body: payload,
+      headers,
+      retry: Boolean(req.idempotency_key),
+      signal,
     });
   }
 
@@ -8191,6 +8219,7 @@ export class Ring0Client {
     return this._request<OidcTokenExchangeResponse>("POST", "/auth/oidc/exchange", {
       body: payload,
       auth: false,
+      requireSecureTransport: true,
       signal,
     });
   }
