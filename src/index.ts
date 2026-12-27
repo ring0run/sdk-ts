@@ -845,6 +845,7 @@ export interface Sandbox {
   node_id: string;
   guest_ip?: string;
   ssh_command: string;
+  ssh_endpoint?: string;
   preview_base_url: string;
   idle_hibernate_secs: number;
   hard_ttl_secs: number;
@@ -2144,6 +2145,48 @@ export interface DeleteVlanResponse {
   deleted: boolean;
   vlan_id: string;
   slug: string;
+}
+
+export interface VlanServiceGrant {
+  id: string;
+  org_id: string;
+  vlan_id: string;
+  source_sandbox_id?: string | null;
+  target_sandbox_id: string;
+  target_vlan_ip?: string | null;
+  target_port: number;
+  protocol: "tcp" | string;
+  wake_on_connect: boolean;
+  label?: string | null;
+  created_at: string;
+}
+
+export interface CreateVlanServiceGrantRequest {
+  source_sandbox_id?: string;
+  target_sandbox_id: string;
+  target_port: number;
+  protocol?: "tcp";
+  wake_on_connect?: boolean;
+  label?: string;
+}
+
+export interface VlanServiceGrantsListResponse {
+  vlan_id: string;
+  grants: VlanServiceGrant[];
+}
+
+export interface CreateVlanServiceGrantResponse {
+  grant: VlanServiceGrant;
+  synced: boolean;
+  failed_sync_sandboxes?: string[];
+}
+
+export interface DeleteVlanServiceGrantResponse {
+  deleted: boolean;
+  grant_id: string;
+  vlan_id: string;
+  synced: boolean;
+  failed_sync_sandboxes?: string[];
 }
 
 export interface DsseSignature {
@@ -6478,6 +6521,50 @@ export class Ring0Client {
     return this._request<DisconnectVlanTailscaleResponse>(
       "DELETE",
       `/vlans/${encodePathSegment(idOrSlug)}/tailscale`,
+      { signal },
+    );
+  }
+
+  /** GET /api/v1/vlans/{id}/grants */
+  async listVlanGrants(idOrSlug: string, signal?: AbortSignal): Promise<VlanServiceGrant[]> {
+    const res = await this._request<VlanServiceGrant[] | VlanServiceGrantsListResponse>(
+      "GET",
+      `/vlans/${encodePathSegment(idOrSlug)}/grants`,
+      { signal, retry: true },
+    );
+    return Array.isArray(res) ? res : (res?.grants ?? []);
+  }
+
+  /** POST /api/v1/vlans/{id}/grants */
+  async createVlanGrant(
+    idOrSlug: string,
+    req: CreateVlanServiceGrantRequest,
+    signal?: AbortSignal,
+  ): Promise<CreateVlanServiceGrantResponse> {
+    const payload = stripUndefined({
+      source_sandbox_id: req.source_sandbox_id?.trim() || undefined,
+      target_sandbox_id: req.target_sandbox_id.trim(),
+      target_port: req.target_port,
+      protocol: req.protocol ?? "tcp",
+      wake_on_connect: req.wake_on_connect,
+      label: req.label?.trim() || undefined,
+    });
+    return this._request<CreateVlanServiceGrantResponse>(
+      "POST",
+      `/vlans/${encodePathSegment(idOrSlug)}/grants`,
+      { body: payload, signal },
+    );
+  }
+
+  /** DELETE /api/v1/vlans/{id}/grants/{grant_id} */
+  async deleteVlanGrant(
+    idOrSlug: string,
+    grantId: string,
+    signal?: AbortSignal,
+  ): Promise<DeleteVlanServiceGrantResponse> {
+    return this._request<DeleteVlanServiceGrantResponse>(
+      "DELETE",
+      `/vlans/${encodePathSegment(idOrSlug)}/grants/${encodePathSegment(grantId)}`,
       { signal },
     );
   }

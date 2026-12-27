@@ -2716,8 +2716,8 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
       }
       assert.equal(
         catalog.tools.length,
-        216,
-        `expected 216 canonical MCP tools in contracts/mcp/tools.json, got ${catalog.tools.length}`,
+        219,
+        `expected 219 canonical MCP tools in contracts/mcp/tools.json, got ${catalog.tools.length}`,
       );
       assert.deepEqual(
         missing,
@@ -6862,5 +6862,122 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
         .onboarding_scope,
       "org_runner_group",
     );
+  });
+
+  it("supports native ssh_endpoint on Sandbox and VLAN Wake-on-TCP service grant CRUD", async () => {
+    const calls: Array<{ method: string; path: string; body?: Record<string, unknown> }> = [];
+    const client = new Ring0Client({
+      apiUrl: "http://127.0.0.1:18080",
+      apiKey: "ring0_test_key",
+      fetch: async (input, init) => {
+        const url = new URL(String(input));
+        const method = init?.method ?? "GET";
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+        calls.push({ method, path: url.pathname, body });
+
+        if (method === "GET" && url.pathname === "/api/v1/sandboxes/sbx-ssh1") {
+          return new Response(
+            JSON.stringify({
+              id: "sbx-ssh1",
+              size: "small",
+              region: "us-east",
+              state: "running",
+              nested_kvm: false,
+              generation: 1,
+              node_id: "node-1",
+              ssh_command: "ring0 ssh sbx-ssh1",
+              ssh_endpoint: "ssh sbx-ssh1@ssh.ring0.run",
+              preview_base_url: "https://on.ring0.run/s/sbx-ssh1",
+              idle_hibernate_secs: 0,
+              hard_ttl_secs: 86400,
+              last_state_change_unix: 1700000000,
+              created_at: "2026-01-01T00:00:00Z",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (method === "POST" && url.pathname === "/api/v1/vlans/staging/grants") {
+          return new Response(
+            JSON.stringify({
+              grant: {
+                id: "vgr-ts-1",
+                org_id: "org-1",
+                vlan_id: "vlan-staging",
+                source_sandbox_id: body?.source_sandbox_id ?? null,
+                target_sandbox_id: body?.target_sandbox_id,
+                target_vlan_ip: "10.200.1.11",
+                target_port: body?.target_port,
+                protocol: "tcp",
+                wake_on_connect: body?.wake_on_connect ?? true,
+                label: body?.label ?? null,
+                created_at: "2026-01-01T00:00:00Z",
+              },
+              synced: true,
+              failed_sync_sandboxes: [],
+            }),
+            { status: 201, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (method === "GET" && url.pathname === "/api/v1/vlans/staging/grants") {
+          return new Response(
+            JSON.stringify({
+              vlan_id: "vlan-staging",
+              grants: [
+                {
+                  id: "vgr-ts-1",
+                  org_id: "org-1",
+                  vlan_id: "vlan-staging",
+                  source_sandbox_id: "sbx-api",
+                  target_sandbox_id: "sbx-db",
+                  target_vlan_ip: "10.200.1.11",
+                  target_port: 5432,
+                  protocol: "tcp",
+                  wake_on_connect: true,
+                  label: "pg",
+                  created_at: "2026-01-01T00:00:00Z",
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (method === "DELETE" && url.pathname === "/api/v1/vlans/staging/grants/vgr-ts-1") {
+          return new Response(
+            JSON.stringify({
+              deleted: true,
+              grant_id: "vgr-ts-1",
+              vlan_id: "vlan-staging",
+              synced: true,
+              failed_sync_sandboxes: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const sbx = await client.getSandbox("sbx-ssh1");
+    assert.equal(sbx.ssh_endpoint, "ssh sbx-ssh1@ssh.ring0.run");
+
+    const created = await client.createVlanGrant("staging", {
+      source_sandbox_id: "sbx-api",
+      target_sandbox_id: "sbx-db",
+      target_port: 5432,
+      wake_on_connect: true,
+      label: "pg",
+    });
+    assert.equal(created.grant.id, "vgr-ts-1");
+    assert.equal(created.grant.target_port, 5432);
+    assert.equal(created.synced, true);
+
+    const listed = await client.listVlanGrants("staging");
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].target_vlan_ip, "10.200.1.11");
+
+    const deleted = await client.deleteVlanGrant("staging", "vgr-ts-1");
+    assert.equal(deleted.deleted, true);
+    assert.equal(deleted.grant_id, "vgr-ts-1");
+    assert.equal(calls.length, 4);
   });
 });
