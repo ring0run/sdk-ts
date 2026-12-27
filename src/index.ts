@@ -68,6 +68,8 @@ export interface BudgetRule {
   window_secs: number;
 }
 
+export type ApprovalLeaseDuration = "single" | "10m" | "1h" | "6h";
+
 export interface ApprovalRule {
   id: string;
   domain: string;
@@ -76,6 +78,70 @@ export interface ApprovalRule {
   webhook_url?: string;
   timeout_secs?: number;
   hibernate_after_secs?: number;
+  require_passkey?: boolean;
+  allowed_lease_durations?: ApprovalLeaseDuration[];
+}
+
+export interface PasskeyAssertion {
+  challenge_id: string;
+  credential_id: string;
+  clientDataJSON: string;
+  authenticatorData: string;
+  signature: string;
+  userHandle?: string | null;
+}
+
+export interface UserPasskey {
+  id: string;
+  user_id: string;
+  org_id: string;
+  credential_id: string;
+  label: string;
+  algorithm: "ES256" | "EdDSA" | "RS256" | string;
+  sign_count: number;
+  created_at: string;
+  last_used_at?: string | null;
+}
+
+export interface ListPasskeysResponse {
+  passkeys: UserPasskey[];
+  rp_id: string;
+  origin: string;
+}
+
+export interface PasskeyRegistrationStartResponse {
+  challenge_id: string;
+  expires_at: string;
+  options: Record<string, unknown>;
+}
+
+export interface PasskeyStepUpStartResponse {
+  challenge_id: string;
+  approval_id: string;
+  sandbox_id?: string | null;
+  expires_at: string;
+  options: Record<string, unknown>;
+}
+
+export interface ApprovalLease {
+  lease_id: string;
+  sandbox_id: string;
+  org_id: string;
+  rule_id: string;
+  host: string;
+  method: string;
+  path_prefix: string;
+  duration_secs: number;
+  created_at: string;
+  expires_at: string;
+  granted_by: string;
+  passkey_verified: boolean;
+  passkey_id?: string | null;
+  approval_id?: string | null;
+  revoked_at?: string | null;
+  revoked_by?: string | null;
+  active: boolean;
+  remaining_secs: number;
 }
 
 export interface GitPushRule {
@@ -1292,11 +1358,15 @@ export interface PendingApproval {
   created_unix: number;
   hibernate_after_secs?: number;
   hibernated?: boolean;
+  require_passkey?: boolean;
+  allowed_lease_durations?: ApprovalLeaseDuration[];
 }
 
 export interface ResolveApprovalRequest {
   approved: boolean;
   reason?: string;
+  lease_duration?: ApprovalLeaseDuration;
+  passkey_assertion?: PasskeyAssertion;
 }
 
 export interface ResolveApprovalResponse {
@@ -1305,6 +1375,10 @@ export interface ResolveApprovalResponse {
   approved: boolean;
   woke_sandbox?: boolean;
   wake_ms?: number;
+  passkey_verified?: boolean;
+  passkey_id?: string;
+  lease_duration?: ApprovalLeaseDuration | string;
+  lease?: ApprovalLease;
 }
 
 export interface BrowserStartRequest {
@@ -5776,11 +5850,38 @@ export class Ring0Client {
         : stripUndefined({
             approved: Boolean(decision.approved),
             reason: decision.reason,
+            lease_duration: decision.lease_duration,
+            passkey_assertion: decision.passkey_assertion,
           });
     return this._request<ResolveApprovalResponse>(
       "POST",
       `/sandboxes/${encodePathSegment(id)}/approvals/${encodePathSegment(approvalId)}`,
       { body: payload },
+    );
+  }
+
+  /** GET /api/v1/sandboxes/{id}/approval-leases */
+  async listApprovalLeases(
+    id: string,
+    signal?: AbortSignal,
+  ): Promise<{ sandbox_id: string; leases: ApprovalLease[] }> {
+    return this._request<{ sandbox_id: string; leases: ApprovalLease[] }>(
+      "GET",
+      `/sandboxes/${encodePathSegment(id)}/approval-leases`,
+      { signal, retry: true },
+    );
+  }
+
+  /** DELETE /api/v1/sandboxes/{id}/approval-leases/{lease_id} */
+  async revokeApprovalLease(
+    id: string,
+    leaseId: string,
+    signal?: AbortSignal,
+  ): Promise<{ revoked: boolean; lease: ApprovalLease }> {
+    return this._request<{ revoked: boolean; lease: ApprovalLease }>(
+      "DELETE",
+      `/sandboxes/${encodePathSegment(id)}/approval-leases/${encodePathSegment(leaseId)}`,
+      { signal },
     );
   }
 
@@ -8358,6 +8459,79 @@ export class Ring0Client {
       responseType: "empty",
       signal,
     });
+  }
+
+  /** GET /api/v1/auth/passkeys */
+  async listPasskeys(signal?: AbortSignal): Promise<ListPasskeysResponse> {
+    return this._request<ListPasskeysResponse>("GET", "/auth/passkeys", {
+      signal,
+      retry: true,
+    });
+  }
+
+  /** POST /api/v1/auth/passkeys/register/start */
+  async startPasskeyRegistration(
+    label?: string,
+    signal?: AbortSignal,
+  ): Promise<PasskeyRegistrationStartResponse> {
+    return this._request<PasskeyRegistrationStartResponse>(
+      "POST",
+      "/auth/passkeys/register/start",
+      {
+        body: stripUndefined({ label }),
+        signal,
+      },
+    );
+  }
+
+  /** POST /api/v1/auth/passkeys/register/finish */
+  async finishPasskeyRegistration(
+    req: { challenge_id: string; label?: string; credential: Record<string, unknown> },
+    signal?: AbortSignal,
+  ): Promise<{ passkey: UserPasskey }> {
+    return this._request<{ passkey: UserPasskey }>(
+      "POST",
+      "/auth/passkeys/register/finish",
+      {
+        body: stripUndefined({
+          challenge_id: req.challenge_id,
+          label: req.label,
+          credential: req.credential,
+        }),
+        signal,
+      },
+    );
+  }
+
+  /** DELETE /api/v1/auth/passkeys/{id} */
+  async deletePasskey(
+    id: string,
+    signal?: AbortSignal,
+  ): Promise<{ deleted: boolean; id: string }> {
+    return this._request<{ deleted: boolean; id: string }>(
+      "DELETE",
+      `/auth/passkeys/${encodePathSegment(id)}`,
+      { signal },
+    );
+  }
+
+  /** POST /api/v1/auth/passkeys/step-up/start */
+  async startPasskeyStepUp(
+    approvalId: string,
+    sandboxId?: string,
+    signal?: AbortSignal,
+  ): Promise<PasskeyStepUpStartResponse> {
+    return this._request<PasskeyStepUpStartResponse>(
+      "POST",
+      "/auth/passkeys/step-up/start",
+      {
+        body: stripUndefined({
+          approval_id: approvalId,
+          sandbox_id: sandboxId,
+        }),
+        signal,
+      },
+    );
   }
 
   /** POST /api/v1/auth/oidc/exchange (public keyless Cloud WIF token exchange) */

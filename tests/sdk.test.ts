@@ -2716,8 +2716,8 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
       }
       assert.equal(
         catalog.tools.length,
-        219,
-        `expected 219 canonical MCP tools in contracts/mcp/tools.json, got ${catalog.tools.length}`,
+        223,
+        `expected 223 canonical MCP tools in contracts/mcp/tools.json, got ${catalog.tools.length}`,
       );
       assert.deepEqual(
         missing,
@@ -6979,5 +6979,84 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
     assert.equal(deleted.deleted, true);
     assert.equal(deleted.grant_id, "vgr-ts-1");
     assert.equal(calls.length, 4);
+  });
+
+  it("supports WebAuthn passkeys and bounded temporary approval leases", async () => {
+    const calls: Array<{ method: string; path: string; body: any }> = [];
+    const client = new Ring0Client({
+      apiUrl: "http://127.0.0.1:18080",
+      apiKey: "ring0_test_key",
+      fetch: async (input, init) => {
+        const u = new URL(String(input));
+        const method = init?.method || "GET";
+        const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+        calls.push({ method, path: u.pathname, body });
+        if (u.pathname === "/api/v1/auth/passkeys" && method === "GET") {
+          return Response.json({
+            passkeys: [{ id: "pk_1", user_id: "u1", org_id: "o1", credential_id: "cid1", label: "Touch ID", algorithm: "ES256", sign_count: 1, created_at: "2026-12-26T00:00:00Z" }],
+            rp_id: "ring0.run",
+            origin: "https://ring0.run",
+          });
+        }
+        if (u.pathname === "/api/v1/auth/passkeys/register/start") {
+          return Response.json({ challenge_id: "wac_1", expires_at: "2026-12-26T00:05:00Z", options: { challenge: "abc" } });
+        }
+        if (u.pathname === "/api/v1/auth/passkeys/register/finish") {
+          return Response.json({ passkey: { id: "pk_1", user_id: "u1", org_id: "o1", credential_id: "cid1", label: "Touch ID", algorithm: "ES256", sign_count: 1, created_at: "2026-12-26T00:00:00Z" } }, { status: 201 });
+        }
+        if (u.pathname === "/api/v1/auth/passkeys/step-up/start") {
+          return Response.json({ challenge_id: "wac_2", approval_id: "apr-1", sandbox_id: "sbx-1", expires_at: "2026-12-26T00:05:00Z", options: { challenge: "def" } });
+        }
+        if (u.pathname === "/api/v1/auth/passkeys/pk_1" && method === "DELETE") {
+          return Response.json({ deleted: true, id: "pk_1" });
+        }
+        if (u.pathname === "/api/v1/sandboxes/sbx-1/approvals/apr-1") {
+          return Response.json({
+            resolved: true,
+            approval_id: "apr-1",
+            approved: true,
+            passkey_verified: true,
+            passkey_id: "pk_1",
+            lease_duration: "10m",
+            lease: { lease_id: "als_1", sandbox_id: "sbx-1", org_id: "o1", rule_id: "r1", host: "api.stripe.com", method: "POST", path_prefix: "/v1/payouts", duration_secs: 600, created_at: "2026-12-26T00:00:00Z", expires_at: "2026-12-26T00:10:00Z", granted_by: "user:u1", passkey_verified: true, active: true, remaining_secs: 600 },
+          });
+        }
+        if (u.pathname === "/api/v1/sandboxes/sbx-1/approval-leases" && method === "GET") {
+          return Response.json({ sandbox_id: "sbx-1", leases: [{ lease_id: "als_1", sandbox_id: "sbx-1", org_id: "o1", rule_id: "r1", host: "api.stripe.com", method: "POST", path_prefix: "/v1/payouts", duration_secs: 600, created_at: "2026-12-26T00:00:00Z", expires_at: "2026-12-26T00:10:00Z", granted_by: "user:u1", passkey_verified: true, active: true, remaining_secs: 590 }] });
+        }
+        if (u.pathname === "/api/v1/sandboxes/sbx-1/approval-leases/als_1" && method === "DELETE") {
+          return Response.json({ revoked: true, lease: { lease_id: "als_1", sandbox_id: "sbx-1", org_id: "o1", rule_id: "r1", host: "api.stripe.com", method: "POST", path_prefix: "/v1/payouts", duration_secs: 600, created_at: "2026-12-26T00:00:00Z", expires_at: "2026-12-26T00:10:00Z", granted_by: "user:u1", passkey_verified: true, active: false, remaining_secs: 0 } });
+        }
+        return Response.json({}, { status: 404 });
+      },
+    });
+
+    const pks = await client.listPasskeys();
+    assert.equal(pks.passkeys.length, 1);
+    const regStart = await client.startPasskeyRegistration("Touch ID");
+    assert.equal(regStart.challenge_id, "wac_1");
+    await client.finishPasskeyRegistration({ challenge_id: "wac_1", label: "Touch ID", credential: { id: "cid1" } });
+    const stepUp = await client.startPasskeyStepUp("apr-1", "sbx-1");
+    assert.equal(stepUp.challenge_id, "wac_2");
+    const resolved = await client.resolveApproval("sbx-1", "apr-1", {
+      approved: true,
+      lease_duration: "10m",
+      passkey_assertion: {
+        challenge_id: "wac_2",
+        credential_id: "cid1",
+        clientDataJSON: "cd",
+        authenticatorData: "ad",
+        signature: "sig",
+      },
+    });
+    assert.equal(resolved.passkey_verified, true);
+    assert.equal(resolved.lease?.lease_id, "als_1");
+    const leases = await client.listApprovalLeases("sbx-1");
+    assert.equal(leases.leases.length, 1);
+    const rev = await client.revokeApprovalLease("sbx-1", "als_1");
+    assert.equal(rev.revoked, true);
+    const del = await client.deletePasskey("pk_1");
+    assert.equal(del.deleted, true);
+    assert.equal(calls.find((c) => c.path === "/api/v1/sandboxes/sbx-1/approvals/apr-1")?.body.lease_duration, "10m");
   });
 });
