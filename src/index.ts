@@ -5303,7 +5303,11 @@ export class Ring0Client {
   }
 
   /** POST /api/v1/sandboxes/{id}/fork */
-  async forkSandbox(id: string, opts: ForkRequest = {}): Promise<Sandbox> {
+  async forkSandbox(
+    id: string,
+    opts: ForkRequest = {},
+    signal?: AbortSignal,
+  ): Promise<Sandbox> {
     const payload = stripUndefined({
       name: opts.name,
       mode: opts.mode,
@@ -5314,10 +5318,14 @@ export class Ring0Client {
       labels: opts.labels,
     });
     const hasBody = Object.keys(payload).length > 0;
-    const headers = opts.idempotency_key ? { "Idempotency-Key": opts.idempotency_key } : undefined;
+    const idempotencyKey = opts.idempotency_key?.trim() || crypto.randomUUID();
+    const headers = { "Idempotency-Key": idempotencyKey };
     return this._request<Sandbox>("POST", `/sandboxes/${encodePathSegment(id)}/fork`, {
       body: hasBody ? payload : undefined,
       headers,
+      signal,
+      timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 120_000) : this.timeoutMs,
+      retry: true,
     });
   }
 
@@ -5389,11 +5397,13 @@ export class Ring0Client {
       snapshot_id: req.snapshot_id,
       name: req.name,
     });
-    const headers = req.idempotency_key ? { "Idempotency-Key": req.idempotency_key } : undefined;
+    const idempotencyKey = req.idempotency_key?.trim() || crypto.randomUUID();
+    const headers = { "Idempotency-Key": idempotencyKey };
     return this._request<Sandbox>("POST", `/sandboxes/${encodePathSegment(id)}/recover`, {
       body: payload,
       headers,
-      retry: Boolean(req.idempotency_key),
+      timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 120_000) : this.timeoutMs,
+      retry: true,
       signal,
     });
   }
@@ -7208,6 +7218,7 @@ export class Ring0Client {
       {
         body: payload,
         signal,
+        timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 180_000) : this.timeoutMs,
       },
     );
   }

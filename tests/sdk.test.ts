@@ -7059,4 +7059,125 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
     assert.equal(del.deleted, true);
     assert.equal(calls.find((c) => c.path === "/api/v1/sandboxes/sbx-1/approvals/apr-1")?.body.lease_duration, "10m");
   });
+
+  it("applies long-operation timeout floors on forkSandbox, recoverSandbox, and debugGhaJob and auto-generates Idempotency-Key for fork and recover", async () => {
+    const recordedTimeouts: number[] = [];
+    const origTimeout = AbortSignal.timeout;
+    AbortSignal.timeout = ((ms: number) => {
+      recordedTimeouts.push(ms);
+      return origTimeout(ms);
+    }) as typeof AbortSignal.timeout;
+
+    try {
+      const seenRequests: Array<{ path: string; idempotencyKey: string | null }> = [];
+      let forkAttempts = 0;
+      let recoverAttempts = 0;
+
+      const client = new Ring0Client({
+        apiUrl: "http://127.0.0.1:18080",
+        apiKey: "ring0_test_key",
+        timeoutMs: 60_000,
+        retryAttempts: 2,
+        retryBaseMs: 1,
+        fetch: async (input, init) => {
+          const url = new URL(String(input));
+          const headers = new Headers(init?.headers);
+          seenRequests.push({
+            path: url.pathname,
+            idempotencyKey: headers.get("Idempotency-Key"),
+          });
+          if (url.pathname === "/api/v1/sandboxes/sbx-1/fork") {
+            forkAttempts += 1;
+            if (forkAttempts === 1) {
+              return new Response(JSON.stringify({ error: "bad_gateway", message: "retry" }), {
+                status: 502,
+              });
+            }
+            return new Response(
+              JSON.stringify({ id: "sbx-fork-auto", state: "running", size: "small", region: "us-east" }),
+              { status: 201 },
+            );
+          }
+          if (url.pathname === "/api/v1/sandboxes/sbx-1/recover") {
+            recoverAttempts += 1;
+            if (recoverAttempts === 1) {
+              return new Response(JSON.stringify({ error: "service_unavailable", message: "retry" }), {
+                status: 503,
+              });
+            }
+            return new Response(
+              JSON.stringify({ id: "sbx-rec-auto", state: "running", size: "small", region: "us-east" }),
+              { status: 201 },
+            );
+          }
+          if (url.pathname === "/api/v1/integrations/github-actions/jobs/ghaj-long/debug") {
+            return new Response(
+              JSON.stringify({
+                sandbox: { id: "sbx-dbg-1", state: "running", size: "small", region: "us-east" },
+                sandboxes: [{ id: "sbx-dbg-1", state: "running", size: "small", region: "us-east" }],
+                job_id: "ghaj-long",
+                github_job_id: 42,
+              }),
+              { status: 201 },
+            );
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+
+      const forked = await client.forkSandbox("sbx-1", { name: "auto-idem-fork" });
+      assert.equal(forked.id, "sbx-fork-auto");
+      assert.equal(forkAttempts, 2);
+
+      const recovered = await client.recoverSandbox("sbx-1", {
+        snapshot_id: "snap-1",
+        name: "auto-idem-recover",
+      });
+      assert.equal(recovered.id, "sbx-rec-auto");
+      assert.equal(recoverAttempts, 2);
+
+      const dbg = await client.debugGhaJob("ghaj-long", { name: "ci-dbg" });
+      assert.equal(dbg.sandbox.id, "sbx-dbg-1");
+
+      // Both attempts of forkSandbox and recoverSandbox share their auto-generated UUID Idempotency-Key
+      const forkKeys = seenRequests
+        .filter((r) => r.path === "/api/v1/sandboxes/sbx-1/fork")
+        .map((r) => r.idempotencyKey);
+      assert.equal(forkKeys.length, 2);
+      assert.ok(forkKeys[0] && forkKeys[0].length >= 16);
+      assert.equal(forkKeys[0], forkKeys[1]);
+
+      const recoverKeys = seenRequests
+        .filter((r) => r.path === "/api/v1/sandboxes/sbx-1/recover")
+        .map((r) => r.idempotencyKey);
+      assert.equal(recoverKeys.length, 2);
+      assert.ok(recoverKeys[0] && recoverKeys[0].length >= 16);
+      assert.equal(recoverKeys[0], recoverKeys[1]);
+
+      // Timeout floors: 120s for fork (2 attempts) + 120s for recover (2 attempts) + 180s for debugGhaJob
+      assert.deepEqual(recordedTimeouts, [120_000, 120_000, 120_000, 120_000, 180_000]);
+
+      // Respects client timeoutMs=0 (disabled) without adding a timeout floor
+      recordedTimeouts.length = 0;
+      const unlimitedClient = new Ring0Client({
+        apiUrl: "http://127.0.0.1:18080",
+        apiKey: "ring0_test_key",
+        timeoutMs: 0,
+        fetch: async () =>
+          new Response(
+            JSON.stringify({
+              sandbox: { id: "sbx-dbg-2", state: "running", size: "small", region: "us-east" },
+              sandboxes: [{ id: "sbx-dbg-2", state: "running", size: "small", region: "us-east" }],
+              job_id: "ghaj-long",
+              github_job_id: 42,
+            }),
+            { status: 201 },
+          ),
+      });
+      await unlimitedClient.debugGhaJob("ghaj-long");
+      assert.deepEqual(recordedTimeouts, []);
+    } finally {
+      AbortSignal.timeout = origTimeout;
+    }
+  });
 });
