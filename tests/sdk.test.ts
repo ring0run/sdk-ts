@@ -6674,4 +6674,77 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
       (err: unknown) => err instanceof Ring0Error && err.code === "invalid_api_url",
     );
   });
+
+  it("supports Wave 5.1 typed secret_kind engines on createSecret, rotateSecret, SecretView, and CredentialRule", async () => {
+    const calls: Array<{ method: string; url: string; body?: Record<string, unknown> }> = [];
+    const client = new Ring0Client({
+      apiUrl: "http://127.0.0.1:18080",
+      apiKey: "ring0_test_key",
+      fetch: async (input, init) => {
+        const method = init?.method ?? "GET";
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+        calls.push({ method, url: String(input), body });
+        if (method === "POST" && String(input).endsWith("/api/v1/secrets")) {
+          return new Response(
+            JSON.stringify({
+              id: "sec-w5-1",
+              name: body?.name,
+              secret_kind: body?.secret_kind ?? "static",
+              engine_metadata: { region: "us-east-1", service: "s3", block_sts_assume_role: true },
+              description: "AWS S3 SigV4",
+              allowed_domains: ["s3.us-east-1.amazonaws.com"],
+              value_preview: "aws_sigv4:us-east-1/s3",
+              version: 1,
+              created_at: "2026-12-26T00:00:00Z",
+              updated_at: "2026-12-26T00:00:00Z",
+            }),
+            { status: 201, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            id: "sec-w5-1",
+            name: "AWS_S3",
+            secret_kind: body?.secret_kind ?? "oauth2_refresh",
+            engine_metadata: { token_url: "https://oauth2.googleapis.com/token", auth_style: "basic" },
+            description: "Rotated",
+            allowed_domains: ["storage.googleapis.com"],
+            value_preview: "oauth2:oauth2.googleapis.com",
+            version: 2,
+            created_at: "2026-12-26T00:00:00Z",
+            updated_at: "2026-12-26T00:01:00Z",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    const created = await client.createSecret({
+      name: "AWS_S3",
+      secret_kind: "aws_sigv4",
+      value: JSON.stringify({
+        access_key_id: "AKIAIOSFODNN7EXAMPLE",
+        secret_access_key: "secret-key-example",
+        region: "us-east-1",
+        service: "s3",
+      }),
+      allowed_domains: ["s3.us-east-1.amazonaws.com"],
+    });
+    assert.equal(created.secret_kind, "aws_sigv4");
+    assert.equal(created.engine_metadata?.region, "us-east-1");
+    assert.equal(calls[0].body?.secret_kind, "aws_sigv4");
+
+    const rotated = await client.rotateSecret("AWS_S3", {
+      secret_kind: "oauth2_refresh",
+      value: JSON.stringify({
+        token_url: "https://oauth2.googleapis.com/token",
+        client_id: "cid",
+        refresh_token: "rt",
+      }),
+      allowed_domains: ["storage.googleapis.com"],
+    });
+    assert.equal(rotated.secret_kind, "oauth2_refresh");
+    assert.equal(rotated.version, 2);
+    assert.equal(calls[1].body?.secret_kind, "oauth2_refresh");
+  });
 });

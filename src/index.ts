@@ -21,6 +21,12 @@ export type SandboxMetricsRange = "1h" | "24h" | "7d";
 export type GitHubActionsScope = "repo" | "org";
 export type ApiKeyAutoScopeMode = "static" | "learning" | "locked";
 export type SandboxConflictPolicy = "error" | "return_existing" | "wake_or_return";
+export type SecretKind =
+  | "static"
+  | "aws_sigv4"
+  | "oauth2_refresh"
+  | "oci_registry"
+  | "mtls_client";
 
 export interface CredentialRule {
   domain: string;
@@ -33,6 +39,8 @@ export interface CredentialRule {
   attach_oidc_token?: boolean;
   /** Substitute placeholder inside bounded JSON request bodies (Content-Length capped at 1 MiB). */
   inject_in_json_body?: boolean;
+  /** Typed host-side credential engine kind (defaults to static or vault secret kind). */
+  secret_kind?: SecretKind;
 }
 
 export type L7RuleAction = "allow" | "deny";
@@ -1760,6 +1768,8 @@ export interface NodeInfo {
 export interface SecretView {
   id: string;
   name: string;
+  secret_kind?: SecretKind;
+  engine_metadata?: Record<string, unknown>;
   description: string;
   allowed_domains: string[];
   value_preview: string;
@@ -1776,12 +1786,14 @@ export interface SecretsListResponse {
 export interface CreateSecretRequest {
   name: string;
   value: string;
+  secret_kind?: SecretKind;
   description?: string;
   allowed_domains?: string[];
 }
 
 export interface RotateSecretRequest {
   value?: string;
+  secret_kind?: SecretKind;
   description?: string;
   allowed_domains?: string[];
 }
@@ -6053,6 +6065,7 @@ export class Ring0Client {
     const payload = stripUndefined({
       name: input.name,
       value: input.value,
+      secret_kind: input.secret_kind,
       description: input.description,
       allowed_domains: input.allowed_domains,
     });
@@ -6068,6 +6081,7 @@ export class Ring0Client {
   async rotateSecret(name: string, input: RotateSecretRequest = {}): Promise<SecretView> {
     const payload = stripUndefined({
       value: input.value,
+      secret_kind: input.secret_kind,
       description: input.description,
       allowed_domains: input.allowed_domains,
     });
