@@ -7180,4 +7180,66 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
       AbortSignal.timeout = origTimeout;
     }
   });
+
+  it("populates Ring0Error.requestId from X-Request-Id and Request-Id headers on 429 errors", async () => {
+    const client = new Ring0Client({
+      apiUrl: "https://api.test",
+      apiKey: VALID_KEY,
+      retryAttempts: 1,
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            error: "resource_exhausted",
+            message: "compute capacity temporarily unavailable",
+            retry_after_secs: 30,
+          }),
+          {
+            status: 429,
+            headers: {
+              "Content-Type": "application/json",
+              "X-Request-Id": "req_0123456789abcdef01234567",
+              "Retry-After": "30",
+              "Should-Retry": "true",
+            },
+          },
+        ),
+    });
+
+    await assert.rejects(
+      () => client.forkSandbox("sbx-1", { name: "fork-child" }),
+      (err: unknown) =>
+        err instanceof Ring0Error &&
+        err.status === 429 &&
+        err.code === "resource_exhausted" &&
+        err.retryAfterSecs === 30 &&
+        err.shouldRetry === true &&
+        err.requestId === "req_0123456789abcdef01234567",
+    );
+
+    const fallbackClient = new Ring0Client({
+      apiUrl: "https://api.test",
+      apiKey: VALID_KEY,
+      retryAttempts: 1,
+      fetch: async () =>
+        new Response(
+          JSON.stringify({ error: "rate_limited", message: "slow down" }),
+          {
+            status: 429,
+            headers: {
+              "Content-Type": "application/json",
+              "Request-Id": "req_fedcba9876543210fedcba98",
+              "Should-Retry": "false",
+            },
+          },
+        ),
+    });
+
+    await assert.rejects(
+      () => fallbackClient.forkSandbox("sbx-1"),
+      (err: unknown) =>
+        err instanceof Ring0Error &&
+        err.status === 429 &&
+        err.requestId === "req_fedcba9876543210fedcba98",
+    );
+  });
 });

@@ -4119,6 +4119,7 @@ export interface Ring0ErrorDetails {
   path?: string;
   retryAfterSecs?: number;
   shouldRetry?: boolean;
+  readonly requestId?: string;
   cause?: unknown;
 }
 
@@ -4145,6 +4146,7 @@ export class Ring0Error extends Error {
   readonly path?: string;
   readonly retryAfterSecs?: number;
   readonly shouldRetry?: boolean;
+  readonly requestId?: string;
 
   constructor(message: string, details: Ring0ErrorDetails = {}) {
     super(message, details.cause !== undefined ? { cause: details.cause } : undefined);
@@ -4156,7 +4158,14 @@ export class Ring0Error extends Error {
     this.path = details.path;
     this.retryAfterSecs = details.retryAfterSecs;
     this.shouldRetry = details.shouldRetry;
+    this.requestId = details.requestId;
   }
+}
+
+function parseRequestIdHeader(headers?: Headers | null): string | undefined {
+  const raw = headers?.get("x-request-id") ?? headers?.get("request-id");
+  const trimmed = raw?.trim();
+  return trimmed ? trimmed : undefined;
 }
 
 function normalizeApiBase(url?: string): string {
@@ -4795,6 +4804,7 @@ export class Ring0Client {
               code: "redirect_not_allowed",
               method,
               path,
+              requestId: parseRequestIdHeader(response.headers),
             },
           );
         }
@@ -4885,6 +4895,7 @@ export class Ring0Client {
           body: text,
           method,
           path,
+          requestId: parseRequestIdHeader(response.headers),
           cause: err,
         });
       }
@@ -4931,6 +4942,7 @@ export class Ring0Client {
       parseRetryAfterBody(parsed);
     const effectiveShouldRetry =
       shouldRetry ?? parseShouldRetryHeader(response.headers?.get("should-retry"));
+    const requestId = parseRequestIdHeader(response.headers);
 
     throw new Ring0Error(`ring0 API error (${response.status} ${code}): ${message}`, {
       status: response.status,
@@ -4940,6 +4952,7 @@ export class Ring0Client {
       path,
       retryAfterSecs: effectiveRetryAfter,
       shouldRetry: effectiveShouldRetry,
+      requestId,
     });
   }
 
