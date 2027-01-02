@@ -477,6 +477,7 @@ export interface NetworkPolicy {
   outbound?: OutboundMode;
   inbound?: InboundMode;
   allow_domains?: string[];
+  observe_l7_domains?: string[];
   credentials?: CredentialRule[];
   l7_rules?: L7Rule[];
   budgets?: BudgetRule[];
@@ -1919,10 +1920,27 @@ export interface AddSshKeyRequest {
   public_key: string;
 }
 
+export type WebhookEvent =
+  | "ready"
+  | "hibernated"
+  | "woken"
+  | "forked"
+  | "resized"
+  | "stopped"
+  | "destroyed"
+  | "approval_required"
+  | "doom_loop_triggered"
+  | "run.completed"
+  | "run.failed"
+  | "idle_warning"
+  | "ttl_expiring"
+  | "alarm.firing"
+  | "alarm.resolved";
+
 export interface WebhookView {
   id: string;
   url: string;
-  events: string[];
+  events: Array<WebhookEvent | (string & {})>;
   enabled: boolean;
   secret?: string;
   secret_prefix?: string;
@@ -1933,7 +1951,7 @@ export interface WebhookView {
 
 export interface CreateWebhookRequest {
   url: string;
-  events: string[];
+  events: Array<WebhookEvent | (string & {})>;
   enabled?: boolean;
 }
 
@@ -1943,6 +1961,160 @@ export interface WebhookTestResult {
   http_status: number | null;
   latency_ms: number;
   error: string | null;
+}
+
+export type AlarmStatus = "ok" | "firing" | "pending_grace" | "paused" | "muted" | "disabled";
+
+export type AlarmInstanceState = "pending_grace" | "ok" | "firing" | "paused";
+
+export type AlarmEventType = "firing" | "resolved" | "muted" | "test" | "target_destroyed";
+
+export type AlarmWhenNotRunning = "pause" | "fire_on_unexpected_stop" | "fire";
+
+export type AlarmEmailRecipientMode =
+  | "org_owners"
+  | "org_admins"
+  | "all_members"
+  | "selected_members";
+
+export type AlarmTarget =
+  | { type: "sandbox"; sandbox_id: string }
+  | { type: "labels"; match_labels: Record<string, string> }
+  | { type: "org"; exclude_ephemeral?: boolean };
+
+export type AlarmCondition =
+  | {
+      type: "egress_inactivity";
+      window_secs?: number;
+      domains?: string[];
+      path_prefix?: string | null;
+      require_success?: boolean;
+    }
+  | {
+      type: "egress_error_spike";
+      window_secs?: number;
+      min_requests?: number;
+      error_rate_pct?: number;
+      domains?: string[];
+      path_prefix?: string | null;
+    };
+
+export interface AlarmEmailConfig {
+  enabled?: boolean;
+  recipient_mode?: AlarmEmailRecipientMode;
+  member_user_ids?: string[];
+}
+
+export interface AlarmChannels {
+  email?: AlarmEmailConfig;
+  notify_webhooks?: boolean;
+  notify_slack?: boolean;
+}
+
+export interface AlarmInput {
+  name: string;
+  description?: string;
+  enabled?: boolean;
+  target: AlarmTarget;
+  condition: AlarmCondition;
+  when_not_running?: AlarmWhenNotRunning;
+  not_running_grace_secs?: number;
+  startup_grace_secs?: number;
+  repeat_interval_secs?: number;
+  notify_on_resolve?: boolean;
+  channels?: AlarmChannels;
+}
+
+export type AlarmUpdateInput = Partial<AlarmInput>;
+
+export interface AlarmWarning {
+  code: string;
+  message: string;
+  sandbox_id?: string;
+  domain?: string;
+}
+
+export interface AlarmInstanceView {
+  alarm_id: string;
+  sandbox_id: string;
+  sandbox_name?: string;
+  sandbox_state?: string;
+  state: AlarmInstanceState;
+  baseline_unix: number;
+  last_matching_activity_unix?: number;
+  last_error_unix?: number;
+  firing_since_unix?: number;
+  last_notified_unix?: number;
+  not_running_since_unix?: number;
+  last_reason?: string;
+  last_evaluated_unix: number;
+  last_error_rate_pct?: number;
+  last_window_requests: number;
+  last_window_errors: number;
+  updated_at_unix: number;
+}
+
+export interface AlarmEventView {
+  id: string;
+  alarm_id: string;
+  sandbox_id?: string;
+  sandbox_name?: string;
+  event_type: AlarmEventType;
+  reason: string;
+  summary: string;
+  outage_duration_secs?: number;
+  channels_notified: string[];
+  created_at_unix: number;
+}
+
+export interface AlarmView {
+  id: string;
+  org_id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  status: AlarmStatus;
+  is_muted: boolean;
+  muted_until_unix?: number;
+  disabled_reason?: string;
+  target: AlarmTarget;
+  condition: AlarmCondition;
+  when_not_running: AlarmWhenNotRunning;
+  not_running_grace_secs: number;
+  startup_grace_secs: number;
+  repeat_interval_secs: number;
+  notify_on_resolve: boolean;
+  channels: AlarmChannels;
+  matched_sandboxes: number;
+  firing_sandboxes: number;
+  last_matching_activity_unix?: number;
+  last_evaluated_unix?: number;
+  instances: AlarmInstanceView[];
+  warnings: AlarmWarning[];
+  created_at_unix: number;
+  updated_at_unix: number;
+  enabled_at_unix: number;
+}
+
+export interface AlarmChannelTestResult {
+  channel: string;
+  status: string;
+  recipients: number;
+  detail?: string;
+}
+
+export interface AlarmMutationResponse {
+  alarm: AlarmView;
+  warnings: AlarmWarning[];
+}
+
+export interface ListAlarmsOptions {
+  sandbox_id?: string;
+  status?: AlarmStatus | string;
+}
+
+export interface ListAlarmEventsOptions {
+  limit?: number;
 }
 
 export interface ApiKeyView {
@@ -3590,6 +3762,8 @@ export interface ConsoleResourceCounts {
   webhooks: number;
   api_keys: number;
   ssh_keys: number;
+  firing_alarms?: number;
+  total_alarms?: number;
   [key: string]: unknown;
 }
 
@@ -7821,6 +7995,152 @@ export class Ring0Client {
       body: {},
       signal,
     });
+  }
+
+  // -------------------------------------------------------------------------
+  // Observability Alarms
+  // -------------------------------------------------------------------------
+
+  /** GET /api/v1/alarms */
+  async listAlarms(
+    opts: ListAlarmsOptions = {},
+    signal?: AbortSignal,
+  ): Promise<AlarmView[]> {
+    const query: Record<string, string | undefined> = {
+      sandbox_id: opts.sandbox_id,
+      status: opts.status,
+    };
+    const data = await this._request<{ alarms?: AlarmView[] } | AlarmView[]>(
+      "GET",
+      "/alarms",
+      {
+        query: opts.sandbox_id !== undefined || opts.status !== undefined ? query : undefined,
+        signal,
+        retry: true,
+      },
+    );
+    return Array.isArray(data) ? data : (data?.alarms ?? []);
+  }
+
+  /** POST /api/v1/alarms */
+  async createAlarm(
+    input: AlarmInput,
+    signal?: AbortSignal,
+  ): Promise<AlarmMutationResponse> {
+    const payload = stripUndefined({
+      name: input.name,
+      description: input.description,
+      enabled: input.enabled,
+      target: input.target,
+      condition: input.condition,
+      when_not_running: input.when_not_running,
+      not_running_grace_secs: input.not_running_grace_secs,
+      startup_grace_secs: input.startup_grace_secs,
+      repeat_interval_secs: input.repeat_interval_secs,
+      notify_on_resolve: input.notify_on_resolve,
+      channels: input.channels,
+    });
+    return this._request<AlarmMutationResponse>("POST", "/alarms", {
+      body: payload,
+      signal,
+    });
+  }
+
+  /** GET /api/v1/alarms/{id} */
+  async getAlarm(id: string, signal?: AbortSignal): Promise<AlarmView> {
+    const data = await this._request<{ alarm?: AlarmView } | AlarmView>(
+      "GET",
+      `/alarms/${encodePathSegment(id)}`,
+      { signal, retry: true },
+    );
+    return "alarm" in data && data.alarm ? data.alarm : (data as AlarmView);
+  }
+
+  /** PATCH /api/v1/alarms/{id} */
+  async updateAlarm(
+    id: string,
+    input: AlarmUpdateInput,
+    signal?: AbortSignal,
+  ): Promise<AlarmMutationResponse> {
+    const payload = stripUndefined({
+      name: input.name,
+      description: input.description,
+      enabled: input.enabled,
+      target: input.target,
+      condition: input.condition,
+      when_not_running: input.when_not_running,
+      not_running_grace_secs: input.not_running_grace_secs,
+      startup_grace_secs: input.startup_grace_secs,
+      repeat_interval_secs: input.repeat_interval_secs,
+      notify_on_resolve: input.notify_on_resolve,
+      channels: input.channels,
+    });
+    return this._request<AlarmMutationResponse>(
+      "PATCH",
+      `/alarms/${encodePathSegment(id)}`,
+      {
+        body: payload,
+        signal,
+      },
+    );
+  }
+
+  /** DELETE /api/v1/alarms/{id} (204 No Content) */
+  async deleteAlarm(id: string, signal?: AbortSignal): Promise<void> {
+    await this._request<void>("DELETE", `/alarms/${encodePathSegment(id)}`, {
+      responseType: "empty",
+      signal,
+    });
+  }
+
+  /** POST /api/v1/alarms/{id}/mute */
+  async muteAlarm(
+    id: string,
+    durationSecs: number,
+    signal?: AbortSignal,
+  ): Promise<AlarmView> {
+    const data = await this._request<{ alarm?: AlarmView } | AlarmView>(
+      "POST",
+      `/alarms/${encodePathSegment(id)}/mute`,
+      {
+        body: { duration_secs: durationSecs },
+        signal,
+      },
+    );
+    return "alarm" in data && data.alarm ? data.alarm : (data as AlarmView);
+  }
+
+  /** POST /api/v1/alarms/{id}/test */
+  async testAlarm(
+    id: string,
+    signal?: AbortSignal,
+  ): Promise<AlarmChannelTestResult[]> {
+    const data = await this._request<
+      { results?: AlarmChannelTestResult[] } | AlarmChannelTestResult[]
+    >("POST", `/alarms/${encodePathSegment(id)}/test`, {
+      body: {},
+      signal,
+    });
+    return Array.isArray(data) ? data : (data?.results ?? []);
+  }
+
+  /** GET /api/v1/alarms/{id}/events */
+  async listAlarmEvents(
+    id: string,
+    opts: ListAlarmEventsOptions = {},
+    signal?: AbortSignal,
+  ): Promise<AlarmEventView[]> {
+    const query: Record<string, number | undefined> = {
+      limit: opts.limit,
+    };
+    const data = await this._request<
+      { events?: AlarmEventView[] } | AlarmEventView[]
+    >("GET", `/alarms/${encodePathSegment(id)}/events`, {
+      query: opts.limit !== undefined ? query : undefined,
+      signal,
+      retry: true,
+    });
+    return Array.isArray(data) ? data : (data?.events ?? []);
   }
 
   // -------------------------------------------------------------------------

@@ -2716,8 +2716,8 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
       }
       assert.equal(
         catalog.tools.length,
-        223,
-        `expected 223 canonical MCP tools in contracts/mcp/tools.json, got ${catalog.tools.length}`,
+        231,
+        `expected 231 canonical MCP tools in contracts/mcp/tools.json, got ${catalog.tools.length}`,
       );
       assert.deepEqual(
         missing,
@@ -7241,5 +7241,229 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
         err.status === 429 &&
         err.requestId === "req_fedcba9876543210fedcba98",
     );
+  });
+
+  it("supports observability alarms CRUD, mute, test, events, observe_l7_domains, and alarm webhook events", async () => {
+    const seen: Array<{ method: string; url: string; body?: unknown }> = [];
+    const sampleAlarm = {
+      id: "alm_01",
+      org_id: "org_01",
+      name: "Anthropic Heartbeat",
+      description: "Alert if inference stops for 24h",
+      enabled: true,
+      status: "ok" as const,
+      is_muted: false,
+      target: { type: "sandbox" as const, sandbox_id: "sbx-1" },
+      condition: {
+        type: "egress_inactivity" as const,
+        window_secs: 86400,
+        domains: ["api.anthropic.com"],
+        path_prefix: "/v1/messages",
+        require_success: true,
+      },
+      when_not_running: "fire_on_unexpected_stop" as const,
+      not_running_grace_secs: 300,
+      startup_grace_secs: 600,
+      repeat_interval_secs: 0,
+      notify_on_resolve: true,
+      channels: {
+        email: { enabled: true, recipient_mode: "org_owners" as const },
+        notify_webhooks: true,
+        notify_slack: true,
+      },
+      matched_sandboxes: 1,
+      firing_sandboxes: 0,
+      last_matching_activity_unix: 1700000500,
+      last_evaluated_unix: 1700000600,
+      instances: [
+        {
+          alarm_id: "alm_01",
+          sandbox_id: "sbx-1",
+          sandbox_name: "agent-prod",
+          sandbox_state: "running",
+          state: "ok" as const,
+          baseline_unix: 1700000000,
+          last_matching_activity_unix: 1700000500,
+          last_evaluated_unix: 1700000600,
+          last_window_requests: 42,
+          last_window_errors: 0,
+          updated_at_unix: 1700000600,
+        },
+      ],
+      warnings: [
+        {
+          code: "l7_visibility_required",
+          message: "Add api.anthropic.com to observe_l7_domains for status checks.",
+          sandbox_id: "sbx-1",
+          domain: "api.anthropic.com",
+        },
+      ],
+      created_at_unix: 1700000000,
+      updated_at_unix: 1700000600,
+      enabled_at_unix: 1700000000,
+    };
+
+    const client = new Ring0Client({
+      apiUrl: "https://api.test",
+      apiKey: VALID_KEY,
+      fetch: async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+        seen.push({ method, url, body });
+        const u = new URL(url);
+        if (method === "GET" && u.pathname === "/api/v1/alarms") {
+          return new Response(JSON.stringify({ alarms: [sampleAlarm] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (method === "POST" && u.pathname === "/api/v1/alarms") {
+          return new Response(JSON.stringify({ alarm: sampleAlarm, warnings: sampleAlarm.warnings }), {
+            status: 201,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (method === "GET" && u.pathname === "/api/v1/alarms/alm_01") {
+          return new Response(JSON.stringify({ alarm: sampleAlarm }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (method === "PATCH" && u.pathname === "/api/v1/alarms/alm_01") {
+          return new Response(
+            JSON.stringify({
+              alarm: { ...sampleAlarm, name: "Updated Heartbeat", enabled: false, status: "disabled" },
+              warnings: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (method === "POST" && u.pathname === "/api/v1/alarms/alm_01/mute") {
+          return new Response(
+            JSON.stringify({
+              alarm: { ...sampleAlarm, is_muted: true, status: "muted", muted_until_unix: 1700086400 },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (method === "POST" && u.pathname === "/api/v1/alarms/alm_01/test") {
+          return new Response(
+            JSON.stringify({
+              results: [
+                { channel: "email", status: "sent", recipients: 2 },
+                { channel: "webhooks", status: "sent", recipients: 1 },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (method === "GET" && u.pathname === "/api/v1/alarms/alm_01/events") {
+          return new Response(
+            JSON.stringify({
+              events: [
+                {
+                  id: "almev_01",
+                  alarm_id: "alm_01",
+                  sandbox_id: "sbx-1",
+                  sandbox_name: "agent-prod",
+                  event_type: "firing",
+                  reason: "egress_inactivity",
+                  summary: "No matching egress for 24h",
+                  channels_notified: ["email", "webhooks"],
+                  created_at_unix: 1700001000,
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (method === "DELETE" && u.pathname === "/api/v1/alarms/alm_01") {
+          return new Response(null, { status: 204 });
+        }
+        if (method === "PUT" && u.pathname === "/api/v1/sandboxes/sbx-1/network-policy") {
+          return new Response(JSON.stringify({ applied: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (method === "POST" && u.pathname === "/api/v1/webhooks") {
+          return new Response(
+            JSON.stringify({ id: "whk_1", url: (body as Record<string, unknown>).url, events: (body as Record<string, unknown>).events, enabled: true }),
+            { status: 201, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ error: "not_found", message: url }), { status: 404 });
+      },
+    });
+
+    const created = await client.createAlarm({
+      name: "Anthropic Heartbeat",
+      description: "Alert if inference stops for 24h",
+      target: { type: "sandbox", sandbox_id: "sbx-1" },
+      condition: {
+        type: "egress_inactivity",
+        window_secs: 86400,
+        domains: ["api.anthropic.com"],
+        path_prefix: "/v1/messages",
+        require_success: true,
+      },
+      when_not_running: "fire_on_unexpected_stop",
+      channels: {
+        email: { enabled: true, recipient_mode: "org_owners" },
+        notify_webhooks: true,
+        notify_slack: true,
+      },
+    });
+    assert.equal(created.alarm.id, "alm_01");
+    assert.equal(created.warnings.length, 1);
+
+    const alarms = await client.listAlarms({ sandbox_id: "sbx-1", status: "ok" });
+    assert.equal(alarms.length, 1);
+    assert.equal(alarms[0].instances[0].last_window_requests, 42);
+
+    const fetched = await client.getAlarm("alm_01");
+    assert.equal(fetched.name, "Anthropic Heartbeat");
+
+    const updated = await client.updateAlarm("alm_01", { name: "Updated Heartbeat", enabled: false });
+    assert.equal(updated.alarm.status, "disabled");
+
+    const muted = await client.muteAlarm("alm_01", 86400);
+    assert.equal(muted.is_muted, true);
+
+    const testResults = await client.testAlarm("alm_01");
+    assert.equal(testResults.length, 2);
+    assert.equal(testResults[0].recipients, 2);
+
+    const events = await client.listAlarmEvents("alm_01", { limit: 20 });
+    assert.equal(events.length, 1);
+    assert.equal(events[0].event_type, "firing");
+
+    await client.deleteAlarm("alm_01");
+
+    const policyRes = await client.updateNetworkPolicy("sbx-1", {
+      outbound: "allow",
+      allow_domains: ["api.anthropic.com"],
+      observe_l7_domains: ["api.anthropic.com"],
+    });
+    assert.equal(policyRes.applied, true);
+    const policyPut = seen.find(
+      (c) => c.method === "PUT" && c.url.endsWith("/api/v1/sandboxes/sbx-1/network-policy"),
+    );
+    assert.deepEqual(
+      (policyPut?.body as Record<string, unknown> | undefined)?.observe_l7_domains,
+      ["api.anthropic.com"],
+    );
+
+    const webhook = await client.createWebhook({
+      url: "https://hooks.example.com/alarms",
+      events: ["alarm.firing", "alarm.resolved"],
+    });
+    assert.deepEqual(webhook.events, ["alarm.firing", "alarm.resolved"]);
+
+    assert.ok(seen.some((c) => c.method === "GET" && c.url.endsWith("/api/v1/alarms?sandbox_id=sbx-1&status=ok")));
+    assert.ok(seen.some((c) => c.method === "GET" && c.url.endsWith("/api/v1/alarms/alm_01/events?limit=20")));
+    assert.ok(seen.some((c) => c.method === "POST" && c.url.endsWith("/api/v1/alarms/alm_01/mute")));
+    assert.ok(seen.some((c) => c.method === "DELETE" && c.url.endsWith("/api/v1/alarms/alm_01")));
   });
 });
