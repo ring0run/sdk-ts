@@ -952,11 +952,47 @@ describe("@ring0/sdk Ring0Client", () => {
     assert.equal(DEFAULT_EDGE_URL, "https://on.ring0.run");
     assert.equal(client.apiUrl, mock.baseUrl);
     assert.equal(client.edgeUrl, "https://on.ring0.run");
-    assert.equal(client.previewUrl("sbx-1", 3000), "https://on.ring0.run/s/sbx-1/3000");
+    assert.equal(client.previewUrl("sbx-1", 3000), "https://sbx-1-3000.on.ring0.run");
     assert.equal(
       client.previewUrl("sbx-1", 3000, "api/health"),
-      "https://on.ring0.run/s/sbx-1/3000/api/health",
+      "https://sbx-1-3000.on.ring0.run/api/health",
     );
+    assert.equal(
+      client.previewUrl("sbx-1", 3000, "/status"),
+      "https://sbx-1-3000.on.ring0.run/status",
+    );
+    const customPortClient = new Ring0Client({
+      apiUrl: mock.baseUrl,
+      edgeUrl: "https://on.ring0.run:8443",
+      apiKey: VALID_KEY,
+    });
+    assert.equal(
+      customPortClient.previewUrl("sbx-1", 3000, "/v1"),
+      "https://sbx-1-3000.on.ring0.run:8443/v1",
+    );
+    for (const localEdge of [
+      "http://localhost:8080",
+      "http://127.0.0.1:8080",
+      "http://[::1]:8080",
+      "http://10.0.0.5:8080",
+    ]) {
+      const localClient = new Ring0Client({
+        apiUrl: mock.baseUrl,
+        edgeUrl: localEdge,
+        apiKey: VALID_KEY,
+      });
+      assert.equal(
+        localClient.previewUrl("sbx-1", 3000, "api/health"),
+        `${localEdge}/s/sbx-1/3000/api/health`,
+      );
+    }
+    for (const badLabel of ["SBX-1", "sbx_1", "sbx.evil", "-sbx", "sbx-", "sbx 1", "a".repeat(60)]) {
+      assert.throws(
+        () => client.previewUrl(badLabel, 3000),
+        (err: unknown) => err instanceof Ring0Error && err.code === "invalid_argument",
+        `expected previewUrl to reject invalid DNS label ${JSON.stringify(badLabel)}`,
+      );
+    }
     assert.ok(createClient({ apiUrl: mock.baseUrl, apiKey: VALID_KEY }) instanceof Ring0Client);
   });
 
@@ -5106,6 +5142,64 @@ describe("@ring0/sdk API parity: receipts, races, stacks, volumes, wire policies
 
     const docs = await client.askDocs("keep-awake", { limit: 3 });
     assert.equal(docs.results[0].markdown_url, "https://ring0.run/docs/cli.md");
+  });
+
+  it("does not auto-retry wakeSandbox({ reboot: true }) on 503/504 while normal wakeSandbox retries", async () => {
+    // 1. Normal wake retries transient 503 and succeeds on attempt 2.
+    let normalAttempts = 0;
+    const normalClient = new Ring0Client({
+      apiUrl: "https://api.ring0.test",
+      apiKey: "r0_test",
+      retryAttempts: 3,
+      retryBaseMs: 1,
+      fetch: async () => {
+        normalAttempts += 1;
+        if (normalAttempts === 1) {
+          return new Response(JSON.stringify({ error: "unavailable", message: "transient" }), {
+            status: 503,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            sandbox: { id: "sbx-wake", state: "running" },
+            wake_ms: 95,
+            generation: 2,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const woke = await normalClient.wakeSandbox("sbx-wake");
+    assert.equal(normalAttempts, 2);
+    assert.equal(woke.wake_ms, 95);
+
+    // 2. Reboot wake must NOT retry on 503 or 504 so a sandbox cannot be cold-booted twice.
+    for (const status of [503, 504]) {
+      let rebootAttempts = 0;
+      const rebootClient = new Ring0Client({
+        apiUrl: "https://api.ring0.test",
+        apiKey: "r0_test",
+        retryAttempts: 3,
+        retryBaseMs: 1,
+        fetch: async () => {
+          rebootAttempts += 1;
+          return new Response(JSON.stringify({ error: "upstream_error", message: "timeout" }), {
+            status,
+            headers: { "content-type": "application/json" },
+          });
+        },
+      });
+      await assert.rejects(
+        () => rebootClient.wakeSandbox("sbx-wake", { reboot: true }),
+        (err: unknown) => err instanceof Ring0Error && err.status === status,
+      );
+      assert.equal(
+        rebootAttempts,
+        1,
+        `wakeSandbox({ reboot: true }) must not retry on HTTP ${status}`,
+      );
+    }
   });
 
   it("supports zero-retention ephemeral create, fork, and stop auto-destroy", async () => {

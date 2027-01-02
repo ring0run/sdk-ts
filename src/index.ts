@@ -4367,6 +4367,22 @@ function isLoopbackHost(hostname?: string): boolean {
   });
 }
 
+function isLocalOrIpHost(hostname?: string): boolean {
+  if (!hostname) return false;
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (h === "localhost") return true;
+  if (h.includes(":")) return true;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(h)) {
+    return h.split(".").every((part) => {
+      const n = Number(part);
+      return Number.isInteger(n) && n >= 0 && n <= 255;
+    });
+  }
+  return false;
+}
+
+const PREVIEW_SANDBOX_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
 function buildSandboxCreateBody(
   req: Partial<CreateSandboxRequest> & { auto_wake?: boolean },
   options: { includeCreateOnly?: boolean; includeNamedOnly?: boolean } = {},
@@ -4743,9 +4759,7 @@ export class Ring0Client {
    * Build the Wake-on-HTTP/WebSocket preview URL for a sandbox port.
    */
   previewUrl(sandboxId: string, port: number, subpath = ""): string {
-    if (!sandboxId) {
-      throw new Ring0Error("sandboxId is required", { code: "invalid_argument" });
-    }
+    const validSandboxId = validatePathSegment("sandboxId", sandboxId);
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       throw new Ring0Error(`invalid port: ${port}`, { code: "invalid_argument" });
     }
@@ -4754,7 +4768,25 @@ export class Ring0Client {
         ? subpath
         : `/${subpath}`
       : "";
-    return `${this.edgeUrl}/s/${encodePathSegment(sandboxId)}/${port}${cleanSubpath}`;
+    try {
+      const parsed = new URL(this.edgeUrl);
+      const scheme = parsed.protocol.replace(/:$/, "");
+      if (scheme && parsed.hostname && !isLocalOrIpHost(parsed.hostname)) {
+        if (
+          !PREVIEW_SANDBOX_LABEL_RE.test(validSandboxId) ||
+          `${validSandboxId}-${port}`.length > 63
+        ) {
+          throw new Ring0Error(`Invalid sandboxId for preview subdomain: ${sandboxId}`, {
+            code: "invalid_argument",
+          });
+        }
+        const authority = parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
+        return `${scheme}://${validSandboxId}-${port}.${authority}${cleanSubpath}`;
+      }
+    } catch (err) {
+      if (err instanceof Ring0Error) throw err;
+    }
+    return `${this.edgeUrl}/s/${encodeURIComponent(validSandboxId)}/${port}${cleanSubpath}`;
   }
 
   private _assertSecureTransport(credentialKind = "credentials"): void {
@@ -5415,7 +5447,7 @@ export class Ring0Client {
       body: hasBody ? payload : undefined,
       signal,
       timeoutMs: this.timeoutMs > 0 ? Math.max(this.timeoutMs, 120_000) : this.timeoutMs,
-      retry: true,
+      retry: !opts.reboot,
     });
   }
 
